@@ -170,6 +170,36 @@ export class AdbBridge {
     this.timer = null;
   }
 
+  async openUrlOnDevice(serial: string, url: string): Promise<{ ok: boolean; error?: string }> {
+    const known = this.devices.find((d) => d.serial === serial && d.state === "device");
+    if (!known) {
+      return { ok: false, error: `USB device ${serial} is not ready (check USB debugging prompt)` };
+    }
+    try {
+      const rev = await this.runner(["-s", serial, "reverse", `tcp:${this.port}`, `tcp:${this.port}`]);
+      if (rev.exitCode !== 0) {
+        return { ok: false, error: rev.stderr.trim() || "Failed to set up ADB USB tunnel" };
+      }
+      const launch = await this.runner([
+        "-s",
+        serial,
+        "shell",
+        "am",
+        "start",
+        "-a",
+        "android.intent.action.VIEW",
+        "-d",
+        url,
+      ]);
+      if (launch.exitCode !== 0) {
+        return { ok: false, error: launch.stderr.trim() || "Failed to open URL on phone" };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   getDevices(): AdbDeviceInfo[] {
     return this.devices.map((device) => ({ ...device }));
   }

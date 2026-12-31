@@ -120,7 +120,7 @@ describe("buildConnectionInfo", () => {
     expect(info.tlsEnabled).toBe(true);
     expect(info.lanIps).toEqual(["192.168.1.42", "10.0.0.7"]);
     expect(info.primaryUrl).toBe("https://192.168.1.42:4749/cam/");
-    expect(info.usbUrl).toBe("http://127.0.0.1:4748/cam/");
+    expect(info.usbUrl).toBe("http://localhost:4748/cam/");
     expect(info.qrSvg).toContain("<svg");
     expect(info.pairingPin).toBe("482910");
     expect(info.pinRequired).toBe(true);
@@ -137,7 +137,7 @@ describe("buildConnectionInfo", () => {
     });
 
     expect(info.primaryUrl).toBe("http://10.1.2.3:4748/cam/");
-    expect(info.usbUrl).toBe("http://127.0.0.1:4748/cam/");
+    expect(info.usbUrl).toBe("http://localhost:4748/cam/");
     expect(info.httpsPort).toBeNull();
     expect(info.pinRequired).toBe(false);
   });

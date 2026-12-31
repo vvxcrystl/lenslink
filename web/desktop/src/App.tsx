@@ -27,10 +27,17 @@ function Outputs({ studio, output }: { studio: Studio; output: OutputSettings })
   const mic = state?.virtualMic;
   const { devicePath, pixelFormat } = output;
   const setup = !cam?.active && (!cam?.loopbackLoaded || !devicePath);
-  const fps = state?.telemetry.sourceId === active?.id ? state?.telemetry.fps : active?.fps;
+  const stats = state?.telemetry.sourceId === active?.id ? state?.telemetry : undefined;
   const shortEdge = frame && Math.min(frame.width, frame.height);
   return <div className="outputs">
-    {frame && <span className="readout">{shortEdge === 2160 ? "4K" : `${shortEdge}p`}{fps ? ` ${Math.round(fps)}fps` : ""}</span>}
+    {frame && <span className="readout">
+      <span>{shortEdge === 2160 ? "4K" : `${shortEdge}p`}</span>
+      {stats && stats.fps > 0 && <>
+        <span>{Math.round(stats.fps)} fps</span>
+        <span>{Math.round(stats.bitrateKbps / 100) / 10} Mbps</span>
+        <span>{Math.round(stats.latencyMs)} ms</span>
+      </>}
+    </span>}
     <button className="pill" aria-label="Virtual cam" title="Virtual cam" aria-pressed={online && !!cam?.active} disabled={!online}
       popoverTarget={setup ? "setup" : undefined}
       onClick={setup ? undefined : () => cam?.active ? action("v4l2/stop") : action("v4l2/start", { devicePath, pixelFormat })}>

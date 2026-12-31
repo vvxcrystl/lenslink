@@ -42,10 +42,28 @@ describe("PresetStore", () => {
     const byName = Object.fromEntries(BUILT_IN_PRESETS.map((p) => [p.name, p]));
     expect(byName["1080p60 Studio"].controls.resolution).toBe("1080p");
     expect(byName["1080p60 Studio"].controls.fps).toBe(60);
+    expect(byName["1080p60 Studio"].controls.bitrateMbps).toBe(16);
+    expect(byName["1080p60 Studio"].controls.quality).toBe(0.78);
+    expect(byName["1080p60 Studio"].controls.sharpness).toBe(0);
     expect(byName["4K Cinema"].controls.resolution).toBe("4k");
+    expect(byName["4K Cinema"].controls.fps).toBe(30);
+    expect(byName["4K Cinema"].controls.bitrateMbps).toBe(35);
+    expect(byName["4K Cinema"].controls.quality).toBe(0.9);
+    expect(byName["4K Cinema"].controls.sharpness).toBe(0);
     expect(byName["Low-Latency USB 720p60"].controls.resolution).toBe("720p");
     expect(byName["Low-Latency USB 720p60"].controls.fps).toBe(60);
+    expect(byName["Low-Latency USB 720p60"].controls.bitrateMbps).toBe(10);
+    expect(byName["Low-Latency USB 720p60"].controls.quality).toBe(0.72);
+    expect(byName["Low-Latency USB 720p60"].controls.sharpness).toBe(0);
+    expect(byName["Low-Light Boost"].controls.resolution).toBe("1080p");
+    expect(byName["Low-Light Boost"].controls.fps).toBe(30);
+    expect(byName["Low-Light Boost"].controls.bitrateMbps).toBe(18);
+    expect(byName["Low-Light Boost"].controls.quality).toBe(0.85);
+    expect(byName["Low-Light Boost"].controls.sharpness).toBe(0);
     expect(byName["Low-Light Boost"].controls.lowLightBoost).toBe(true);
+    for (const preset of BUILT_IN_PRESETS) {
+      expect(preset.controls.sharpness).toBe(0);
+    }
 
     const store = new PresetStore(presetFile("missing"));
     const list = await store.load();

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_CAMERA_CONTROLS, type CameraControls, type WsMessage } from "@lenslink/shared";
 import {
   applyCamera, createAudioContext, inspectCamera, sendAudio, sendVideo, unknownCamera, videoConstraints,
+  type EncoderInfo,
 } from "./capture";
 
 type Patch = Partial<CameraControls>;
@@ -20,6 +21,17 @@ function post(ws: WebSocket | null, message: WsMessage) {
 
 function release(stream?: MediaStream) {
   stream?.getTracks().forEach(track => track.stop());
+}
+
+async function openCamera(request: CameraControls, cancelled: () => boolean) {
+  const video = videoConstraints(request);
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video });
+  } catch (error) {
+    if (cancelled() || request.fps < 60 || !(error instanceof DOMException)
+      || error.name !== "OverconstrainedError") throw error;
+    return navigator.mediaDevices.getUserMedia({ video: { ...video, frameRate: { ideal: request.fps } } });
+  }
 }
 
 function useWakeLock(active: boolean) {
@@ -48,6 +60,9 @@ function useWakeLock(active: boolean) {
 
 export function useCamera() {
   const video = useRef<HTMLVideoElement>(null);
+  const sender = useRef<ReturnType<typeof sendVideo> | null>(null);
+  const [encoder, setEncoder] = useState<EncoderInfo>();
+  const [frameRate, setFrameRate] = useState<number>();
   const socket = useRef<WebSocket | null>(null);
   const context = useRef<AudioContext | null>(null);
   const pin = useRef(new URLSearchParams(location.search).get("pin") ?? "");
@@ -125,7 +140,7 @@ export function useCamera() {
       try {
         const request = latest.current;
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(request) });
+          stream = await openCamera(request, () => cancelled);
         } catch (error) {
           if (cancelled || !request.deviceId || !(error instanceof DOMException)
             || !["OverconstrainedError", "NotFoundError"].includes(error.name)) throw error;
@@ -145,6 +160,7 @@ export function useCamera() {
           setTrack(undefined);
         };
         setTrack(camera);
+        setFrameRate(camera.getSettings().frameRate);
         const result = await inspectCamera(camera);
         if (!cancelled) setCapabilities(result);
       } catch (error) {
@@ -171,6 +187,8 @@ export function useCamera() {
     let cancelled = false;
     void applyCamera(track, latest.current).catch(() => {
       if (!cancelled) setNotice("The camera rejected a setting.");
+    }).then(() => {
+      if (!cancelled) setFrameRate(track.getSettings().frameRate);
     });
     return () => { cancelled = true; };
   }, [track, zoom, torch, exposureCompensation, focusMode, focusDistance, whiteBalanceMode, colorTemperature]);
@@ -219,6 +237,9 @@ export function useCamera() {
             setControls(c => ({ ...c, ...message.patch }));
             break;
           }
+          case "keyframe:request":
+            sender.current?.requestKeyFrame();
+            break;
           case "ping":
             post(ws, { type: "pong", ts: message.ts });
             break;
@@ -257,7 +278,13 @@ export function useCamera() {
   }, [live, capabilities]);
 
   useEffect(() => {
-    if (track && live) return sendVideo(video.current!, socket.current!, () => latest.current);
+    if (!track || !live) return;
+    const stream = sendVideo(video.current!, socket.current!, () => latest.current, setEncoder);
+    sender.current = stream;
+    return () => {
+      sender.current = null;
+      stream.stop();
+    };
   }, [track, live, startedAt]);
 
   useEffect(() => {
@@ -303,7 +330,7 @@ export function useCamera() {
 
   return {
     video, status, controls, capabilities, cameraError, notice, audioError, level, live, active,
-    startedAt, track, start, stop, update,
+    startedAt, track, frameRate: track && frameRate, encoder, start, stop, update,
     retry: () => setAttempt(a => a + 1),
     pair(value: string) { pin.current = value; start(); },
     dismiss() { setNotice(""); },

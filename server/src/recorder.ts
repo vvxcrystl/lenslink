@@ -15,6 +15,7 @@ export interface MediaRecorderServiceOptions {
 export interface StartRecordingOptions {
   format?: "mp4" | "webm";
   fps?: number;
+  inputCodec?: "mjpeg" | "h264";
 }
 
 interface CloseResult {
@@ -124,48 +125,87 @@ export class MediaRecorderService {
     if (!Number.isFinite(fps) || fps <= 0 || fps > 240) {
       throw new Error(`Invalid recording fps: ${String(fps)}`);
     }
+    const inputCodec = opts.inputCodec ?? "mjpeg";
+    if (inputCodec !== "mjpeg" && inputCodec !== "h264") {
+      throw new Error(`Unsupported input codec: ${String(inputCodec)}`);
+    }
 
     mkdirSync(this.recordingsDir, { recursive: true });
     const startedAt = Date.now();
     const filename = `rec-${startedAt}-${randomBytes(3).toString("hex")}.${format}`;
     const filePath = resolve(this.recordingsDir, filename);
 
-    const codecArgs =
-      format === "mp4"
-        ? [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-color_range",
-            "tv",
-            "-movflags",
-            "+faststart",
-          ]
-        : ["-c:v", "libvpx", "-b:v", "4M", "-pix_fmt", "yuv420p"];
+    let args: string[];
+    if (inputCodec === "h264") {
+      const codecArgs =
+        format === "mp4"
+          ? ["-c:v", "copy", "-movflags", "+faststart"]
+          : [
+              "-c:v",
+              "libvpx",
+              "-deadline",
+              "realtime",
+              "-cpu-used",
+              "6",
+              "-b:v",
+              "4M",
+            ];
+      args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "h264",
+        "-r",
+        String(fps),
+        "-i",
+        "pipe:0",
+        ...codecArgs,
+        "-an",
+        filePath,
+      ];
+    } else {
+      const codecArgs =
+        format === "mp4"
+          ? [
+              "-c:v",
+              "libx264",
+              "-preset",
+              "veryfast",
+              "-pix_fmt",
+              "yuv420p",
+              "-color_range",
+              "tv",
+              "-movflags",
+              "+faststart",
+            ]
+          : ["-c:v", "libvpx", "-b:v", "4M", "-pix_fmt", "yuv420p"];
 
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "image2pipe",
-      "-vcodec",
-      "mjpeg",
-      "-r",
-      String(fps),
-      "-i",
-      "pipe:0",
-      ...codecArgs,
-      "-vf",
-      "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv",
-      "-r",
-      String(fps),
-      "-an",
-      filePath,
-    ];
+      args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-r",
+        String(fps),
+        "-i",
+        "pipe:0",
+        ...codecArgs,
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv",
+        "-r",
+        String(fps),
+        "-an",
+        filePath,
+      ];
+    }
 
     const proc = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
 

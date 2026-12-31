@@ -262,6 +262,13 @@ function makeFetchHandler(hub: LensLinkHub, isHttps: boolean) {
           return Response.json(await hub.refreshAdb());
         }
 
+        if (pathname === "/api/adb/open" && req.method === "POST") {
+          const body = await readJsonBody<{ serial?: string }>(req).catch(
+            (): { serial?: string } => ({}),
+          );
+          return Response.json(await hub.openUsbOnPhone(body.serial));
+        }
+
         if (pathname === "/api/pairing/pin" && req.method === "POST") {
           const body = await readJsonBody<{ pinRequired?: boolean; regenerate?: boolean }>(req);
           return Response.json(await hub.updatePairingPin(body));

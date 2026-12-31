@@ -72,8 +72,17 @@ function Pairing({ studio, method, choose, done }: PairingProps & { done?: () =>
           </div>
           {state.adbDevices.length ? state.adbDevices.map(device => <div className="row" key={device.serial}>
             <span className="truncate" title={device.serial}>{device.model || device.serial}</span>
-            <small>{device.reverseActive ? `Ready on port ${device.reversePort}` :
-              device.state === "device" ? "Connected" : device.state}</small>
+            {device.state === "device" ? (
+              <button
+                type="button"
+                className="button"
+                onClick={() => action("adb/open", { serial: device.serial }, `Opened slopCam on ${device.model || device.serial}`)}
+              >
+                Open on phone
+              </button>
+            ) : (
+              <small>{device.state}</small>
+            )}
           </div>) : <small>No USB devices detected</small>}
         </div>
         <Address url={connection.usbUrl} />

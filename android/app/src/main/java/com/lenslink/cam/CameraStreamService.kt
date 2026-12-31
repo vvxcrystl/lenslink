@@ -13,17 +13,23 @@ import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCase
 import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -74,9 +80,12 @@ object StreamState {
  * Foreground service that keeps the camera (and optionally the microphone) streaming
  * to the LensLink hub while the app is backgrounded or the screen is off.
  *
- * Pipeline: CameraX [ImageAnalysis] (YUV_420_888, KEEP_ONLY_LATEST) -> NV21 -> single-pass
- * rotation transform -> [YuvImage] JPEG at the requested quality -> LensLink
- * binary frame 0x01 -> WebSocket. Audio comes from [AudioStreamer] as 0x02 frames.
+ * Pipeline: CameraX [Preview] -> zero-copy GPU surface -> hardware [H264Encoder]
+ * (MediaCodec AVC High profile, Annex-B with SPS+PPS before every IDR) -> LensLink
+ * binary frame 0x03 -> WebSocket. If MediaCodec init fails, falls back to
+ * [ImageAnalysis] (YUV_420_888, KEEP_ONLY_LATEST) -> NV21 -> single-pass rotation
+ * transform -> [YuvImage] JPEG -> binary frame 0x01. Audio comes from [AudioStreamer]
+ * as 0x02 frames.
  *
  * Hardware controls applied through CameraX: lens (front/back or pinned deviceId),
  * resolution/fps (rebind), JPEG quality, zoom, torch, exposure compensation.
@@ -118,8 +127,15 @@ class CameraStreamService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var providerRequested = false
     private var camera: Camera? = null
+    private var preview: Preview? = null
     private var analysis: ImageAnalysis? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val encoderLock = Any()
+    @Volatile
+    private var h264Encoder: H264Encoder? = null
+    @Volatile
+    private var jpegFallback = false
 
     @Volatile
     private var controls = CameraControls()
@@ -132,7 +148,9 @@ class CameraStreamService : LifecycleService() {
 
     private var audioPermitted = false
     private var foregroundWithMic = false
+    @Volatile
     private var framesSent = 0L
+    @Volatile
     private var lastFramesPublishNs = 0L
 
     private val zoomObserver = Observer<ZoomState> { zoom ->
@@ -221,7 +239,9 @@ class CameraStreamService : LifecycleService() {
         controls = CameraControls().let { if (audioPermitted) it else it.copy(audioEnabled = false) }
         capabilities = null
         framesSent = 0
+        lastFramesPublishNs = 0L
         encoder = Nv21FrameEncoder()
+        jpegFallback = false
         foregroundWithMic = false
         val wantsMic = controls.audioEnabled && audioPermitted
 
@@ -306,6 +326,12 @@ class CameraStreamService : LifecycleService() {
                         if (running && session == mySession) handleServerMessage(text)
                     }
                 }
+
+                override fun onKeyframeRequest() {
+                    mainHandler.post {
+                        if (running && session == mySession) h264Encoder?.requestKeyFrame()
+                    }
+                }
             },
             allowSelfSignedTls = allowSelfSigned,
         )
@@ -380,11 +406,13 @@ class CameraStreamService : LifecycleService() {
             // Already unbound.
         }
         analysis = null
+        preview = null
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
             // Provider already shut down.
         }
+        stopH264Encoder()
         cameraProvider = null
         providerRequested = false
         cameraExecutor?.shutdownNow()
@@ -475,6 +503,9 @@ class CameraStreamService : LifecycleService() {
             if (previous.torch != updated.torch) applyTorch(updated.torch)
             if (previous.exposureCompensation != updated.exposureCompensation) {
                 applyExposure(updated.exposureCompensation)
+            }
+            if (previous.bitrateMbps != updated.bitrateMbps) {
+                h264Encoder?.setBitrate(updated.bitrateMbps)
             }
         }
 
@@ -571,6 +602,7 @@ class CameraStreamService : LifecycleService() {
         val oldCamera = camera
         val oldAnalysis = analysis
         camera = null
+        preview = null
         analysis = null
         if (oldCamera != null) {
             try {
@@ -589,43 +621,31 @@ class CameraStreamService : LifecycleService() {
         } catch (e: Exception) {
             Log.w(TAG, "Camera unbindAll failed", e)
         }
+        stopH264Encoder()
 
         val target = Protocol.RESOLUTIONS[requested.resolution] ?: Protocol.RESOLUTIONS.getValue("1080p")
         val selector = resolveSelector(provider, requested)
 
-        // Frame rate is paced by the analyzer throttle; ImageAnalysis 1.4.x has no frame-rate builder option.
         // The 1440p and 4k presets ask CameraX to prefer resolution over capture rate; lower presets
         // keep the capture-rate-first default so they stay fast on modest hardware.
         val wantsHighRes = requested.resolution == "1440p" || requested.resolution == "4k"
-        val newAnalysis = try {
-            ImageAnalysis.Builder()
-                .setResolutionSelector(
-                    ResolutionSelector.Builder()
-                        .setAllowedResolutionMode(
-                            if (wantsHighRes) {
-                                ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
-                            } else {
-                                ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION
-                            }
-                        )
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(target.width, target.height),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
-                            )
-                        )
-                        .build()
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAllowedResolutionMode(
+                if (wantsHighRes) {
+                    ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                } else {
+                    ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION
+                }
+            )
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(target.width, target.height),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                 )
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                .build()
-        } catch (e: Exception) {
-            failAndStop("Could not configure image analysis: ${e.message ?: e.javaClass.simpleName}")
-            return
-        }
+            )
+            .build()
 
         val analyzerSession = session
-        newAnalysis.setAnalyzer(executor, Analyzer(analyzerSession))
 
         // Try the requested lens first, then the default camera for that facing, then the other
         // facing (e.g. a front-camera request on a device that only has a back camera).
@@ -647,22 +667,55 @@ class CameraStreamService : LifecycleService() {
         var bound: Camera? = null
         var lastBindError: Exception? = null
         for (candidate in candidates) {
+            var newPreview: Preview? = null
+            var newAnalysis: ImageAnalysis? = null
             try {
-                bound = provider.bindToLifecycle(this, candidate, newAnalysis)
+                val useCases = mutableListOf<UseCase>()
+                if (!jpegFallback) {
+                    val previewBuilder = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                    applyAeFpsRange(provider, candidate, previewBuilder, requested)
+                    val previewUseCase = previewBuilder.build()
+                    previewUseCase.setSurfaceProvider(
+                        executor,
+                        object : Preview.SurfaceProvider {
+                            override fun onSurfaceRequested(request: SurfaceRequest) {
+                                onPreviewSurfaceRequested(request, analyzerSession)
+                            }
+                        },
+                    )
+                    newPreview = previewUseCase
+                    useCases.add(previewUseCase)
+                } else {
+                    val analysisUseCase = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        .build()
+                    analysisUseCase.setAnalyzer(executor, Analyzer(analyzerSession))
+                    newAnalysis = analysisUseCase
+                    useCases.add(analysisUseCase)
+                }
+                bound = provider.bindToLifecycle(this, candidate, *useCases.toTypedArray())
+                preview = newPreview
+                analysis = newAnalysis
                 break
             } catch (e: Exception) {
+                try {
+                    newAnalysis?.clearAnalyzer()
+                } catch (_: Exception) {
+                    // ignore
+                }
                 lastBindError = e
                 Log.w(TAG, "Camera bind failed for $candidate", e)
             }
         }
         if (bound == null) {
-            newAnalysis.clearAnalyzer()
             failAndStop("Camera unavailable: ${lastBindError?.message ?: "bind failed"}")
             return
         }
 
         camera = bound
-        analysis = newAnalysis
         try {
             bound.cameraInfo.zoomState.observe(this, zoomObserver)
         } catch (e: Exception) {
@@ -673,6 +726,136 @@ class CameraStreamService : LifecycleService() {
         applyZoom(controls.zoom)
         applyTorch(controls.torch)
         applyExposure(controls.exposureCompensation)
+    }
+
+    /** Requests a fixed [60, 60] Camera2 AE target FPS range when the camera advertises it. */
+    private fun applyAeFpsRange(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        builder: Preview.Builder,
+        requested: CameraControls,
+    ) {
+        if (requested.fps < 60) return
+        val info = try {
+            selector.filter(provider.availableCameraInfos).firstOrNull()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val ranges: Array<Range<Int>> = try {
+            Camera2CameraInfo.from(info)
+                .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val target = 60
+        if (ranges.none { it.lower == target && it.upper == target }) return
+        try {
+            Camera2Interop.Extender(builder)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(target, target))
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not set 60fps AE target range", e)
+        }
+    }
+
+    /**
+     * Preview surface callback: builds the hardware H264 encoder at the surface resolution and
+     * hands its input surface straight to CameraX. Falls back to JPEG ImageAnalysis if MediaCodec
+     * refuses to start.
+     */
+    private fun onPreviewSurfaceRequested(request: SurfaceRequest, boundSession: Int) {
+        if (!running || session != boundSession) {
+            request.willNotProvideSurface()
+            return
+        }
+        val executor = cameraExecutor
+        val width = request.resolution.width
+        val height = request.resolution.height
+        if (executor == null || width <= 0 || height <= 0) {
+            request.willNotProvideSurface()
+            fallbackToJpeg(boundSession)
+            return
+        }
+        val c = controls
+        val created = H264Encoder.create(
+            width = width,
+            height = height,
+            fps = c.fps,
+            bitrateMbps = c.bitrateMbps,
+        ) { annexB, _ -> onEncodedH264Frame(annexB, width, height) }
+        if (created == null) {
+            request.willNotProvideSurface()
+            fallbackToJpeg(boundSession)
+            return
+        }
+        var previous: H264Encoder? = null
+        val accepted = synchronized(encoderLock) {
+            if (!running || session != boundSession || jpegFallback) {
+                false
+            } else {
+                previous = h264Encoder
+                h264Encoder = created
+                true
+            }
+        }
+        previous?.stop()
+        if (!accepted) {
+            created.stop()
+            request.willNotProvideSurface()
+            return
+        }
+        try {
+            request.provideSurface(created.inputSurface, executor) { result ->
+                Log.d(TAG, "H264 preview surface released (${result.resultCode})")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "provideSurface failed", e)
+            stopH264Encoder()
+            fallbackToJpeg(boundSession)
+        }
+    }
+
+    private fun fallbackToJpeg(boundSession: Int) {
+        mainHandler.post {
+            if (!running || session != boundSession || jpegFallback) return@post
+            jpegFallback = true
+            Log.w(TAG, "Hardware H.264 encoder unavailable — falling back to JPEG ImageAnalysis")
+            scheduleBind()
+        }
+    }
+
+    private fun stopH264Encoder() {
+        val old = synchronized(encoderLock) {
+            val encoder = h264Encoder
+            h264Encoder = null
+            encoder
+        }
+        try {
+            old?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Stopping H.264 encoder failed", e)
+        }
+    }
+
+    private fun onEncodedH264Frame(annexB: ByteArray, width: Int, height: Int) {
+        if (!running) return
+        val ws = client ?: return
+        if (!ws.isConnected) return
+        val frame = Protocol.encodeVideoH264Frame(
+            timestampMs = System.currentTimeMillis().toDouble(),
+            width = width,
+            height = height,
+            annexB = annexB,
+        )
+        if (ws.sendBinary(frame)) recordFrameSent(System.nanoTime())
+    }
+
+    private fun recordFrameSent(nowNs: Long) {
+        framesSent += 1
+        if (nowNs - lastFramesPublishNs >= 250_000_000L) {
+            lastFramesPublishNs = nowNs
+            val sent = framesSent
+            StreamState.update { if (it.running) it.copy(framesSent = sent) else it }
+        }
     }
 
     private fun updateCapabilities() {
@@ -793,14 +976,7 @@ class CameraStreamService : LifecycleService() {
                 lastSentNs = nowNs
 
                 val frame = encoder.encode(image, c, System.currentTimeMillis().toDouble()) ?: return
-                if (ws.sendBinary(frame)) {
-                    framesSent += 1
-                    if (nowNs - lastFramesPublishNs >= 250_000_000L) {
-                        lastFramesPublishNs = nowNs
-                        val sent = framesSent
-                        StreamState.update { if (it.running) it.copy(framesSent = sent) else it }
-                    }
-                }
+                if (ws.sendBinary(frame)) recordFrameSent(nowNs)
             } catch (e: Exception) {
                 Log.w(TAG, "Frame analysis error", e)
             } finally {

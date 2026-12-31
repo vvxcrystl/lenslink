@@ -83,6 +83,8 @@ export class LensLinkHub {
   private lastFrameHeight = 0;
   private activeCodec: "jpeg" | "h264" = "jpeg";
   private userDisabledVirtualCam = false;
+  private v4l2InputCodec: "mjpeg" | "h264" | null = "mjpeg";
+  private v4l2SwitchingCodec = false;
 
   // Telemetry accumulators (reset every 1s window)
   private windowFrames = 0;
@@ -311,6 +313,13 @@ export class LensLinkHub {
     }
   }
 
+  private requestActiveCameraKeyframe(): void {
+    if (!this.activeSourceId) return;
+    const ws = this.cameraSockets.get(this.activeSourceId);
+    if (!ws) return;
+    this.sendJson(ws, { type: "keyframe:request" });
+  }
+
   broadcastState(): void {
     this.broadcastToStudios({ type: "state", state: this.getStateSnapshot() });
   }
@@ -402,6 +411,17 @@ export class LensLinkHub {
       this.clearFrameCache();
     }
     this.broadcastState();
+
+    // Stop the virtual camera when the last source disconnects so ffmpeg does not
+    // hold /dev/video10 open and stall consumer apps. Keep userDisabledVirtualCam
+    // untouched so reconnecting a phone auto-starts it again.
+    if (this.sources.size === 0 && this.v4l2.getStatus().active) {
+      this.v4l2InputCodec = "mjpeg";
+      this.v4l2SwitchingCodec = false;
+      void Promise.resolve(this.v4l2.stop())
+        .then(() => this.broadcastState())
+        .catch(() => {});
+    }
   }
 
   private isH264KeyFrame(data: Uint8Array): boolean {
@@ -426,6 +446,7 @@ export class LensLinkHub {
     height: number,
     timestampMs: number,
     codec: "jpeg" | "h264" = "jpeg",
+    rawPacket?: Uint8Array,
   ): void {
     if (sourceId !== this.activeSourceId) return;
 
@@ -449,6 +470,18 @@ export class LensLinkHub {
         src.height = this.lastFrameHeight;
         this.broadcastState();
       }
+      if (this.lastFrameWidth > 0 && this.lastFrameHeight > 0) {
+        const v4l2WithDims = this.v4l2 as V4l2VirtualCam & {
+          setSourceDimensions?: (w: number, h: number) => Promise<void> | void;
+        };
+        try {
+          void Promise.resolve(
+            v4l2WithDims.setSourceDimensions?.(this.lastFrameWidth, this.lastFrameHeight),
+          ).catch(() => {});
+        } catch {
+          // Optional dimension sync hook; ignore if unsupported.
+        }
+      }
     }
 
     this.totalFramesReceived++;
@@ -465,27 +498,48 @@ export class LensLinkHub {
     // Feed Linux V4L2 virtual camera if active (auto-matching mjpeg vs h264 input)
     if (this.v4l2.getStatus().active) {
       const targetInputCodec = codec === "h264" ? "h264" : "mjpeg";
-      void this.v4l2.setInputCodec(targetInputCodec).catch(() => {});
-      const ok = this.v4l2.writeFrame(payload);
-      if (!ok) this.totalFramesDropped++;
+      if (this.v4l2InputCodec !== targetInputCodec) {
+        this.v4l2InputCodec = targetInputCodec;
+        this.v4l2SwitchingCodec = true;
+        this.totalFramesDropped++;
+        void Promise.resolve(this.v4l2.setInputCodec(targetInputCodec))
+          .then(() => {
+            this.v4l2SwitchingCodec = false;
+            if (targetInputCodec === "h264" && this.v4l2.getStatus().active) {
+              this.requestActiveCameraKeyframe();
+            }
+          })
+          .catch(() => {
+            this.v4l2SwitchingCodec = false;
+            if (this.v4l2InputCodec === targetInputCodec) this.v4l2InputCodec = null;
+          });
+      } else if (this.v4l2SwitchingCodec) {
+        this.totalFramesDropped++;
+      } else {
+        const ok = this.v4l2.writeFrame(payload);
+        if (!ok) this.totalFramesDropped++;
+      }
     }
 
-    // Feed local recorder if active (MJPEG frames)
-    if (codec === "jpeg" && this.recorder.getRecordingStatus().active) {
+    // Feed local recorder if active (JPEG or H.264, matching the codec chosen at start)
+    if (this.recorder.getRecordingStatus().active) {
       this.recorder.writeFrame(payload);
     }
 
-    // Relay binary frame to connected desktop studio clients
+    // Relay binary frame to connected desktop studio clients. Camera WS packets
+    // already carry the binary header, so forward the original buffer untouched.
     if (this.studioClients.size > 0) {
       const frameType =
         codec === "h264" ? BinaryFrameType.VideoH264 : BinaryFrameType.VideoJpeg;
-      const packet = encodeBinaryFrame(
-        frameType,
-        timestampMs,
-        this.lastFrameWidth,
-        this.lastFrameHeight,
-        payload,
-      );
+      const packet =
+        rawPacket ??
+        encodeBinaryFrame(
+          frameType,
+          timestampMs,
+          this.lastFrameWidth,
+          this.lastFrameHeight,
+          payload,
+        );
       for (const ws of this.studioClients) {
         try {
           ws.send(packet);
@@ -574,17 +628,24 @@ export class LensLinkHub {
     pixelFormat?: "yuyv422" | "yuv420p";
   }): Promise<VirtualCamStatus> {
     this.userDisabledVirtualCam = false;
+    const inputCodec = this.activeCodec === "h264" ? "h264" : "mjpeg";
     const status = await this.v4l2.start({
       devicePath: opts?.devicePath,
       pixelFormat: opts?.pixelFormat,
       controls: this.controls,
+      inputCodec,
     });
+    this.v4l2InputCodec = inputCodec;
+    this.v4l2SwitchingCodec = false;
+    this.requestActiveCameraKeyframe();
     this.broadcastState();
     return status;
   }
 
   async stopVirtualCam(): Promise<VirtualCamStatus> {
     this.userDisabledVirtualCam = true;
+    this.v4l2InputCodec = "mjpeg";
+    this.v4l2SwitchingCodec = false;
     const status = await this.v4l2.stop();
     this.broadcastState();
     return status;
@@ -616,10 +677,16 @@ export class LensLinkHub {
         : activeSource && activeSource.fps > 0
           ? activeSource.fps
           : this.controls.fps;
-    const status = await this.recorder.startRecording({
+    const startOpts: {
+      format: "mp4" | "webm";
+      fps: number;
+      inputCodec: "mjpeg" | "h264";
+    } = {
       format: opts?.format ?? "mp4",
       fps: Math.max(1, Math.min(120, Math.round(effectiveFps))),
-    });
+      inputCodec: this.activeCodec === "h264" ? "h264" : "mjpeg",
+    };
+    const status = await this.recorder.startRecording(startOpts);
     this.broadcastState();
     return status;
   }
@@ -665,6 +732,23 @@ export class LensLinkHub {
     return devices;
   }
 
+  async openUsbOnPhone(serial?: string): Promise<{ ok: boolean; serial: string; url: string }> {
+    const devices = await this.adb.refresh();
+    const target = serial
+      ? devices.find((d) => d.serial === serial && d.state === "device")
+      : devices.find((d) => d.state === "device");
+    if (!target) {
+      throw new Error("No authorized Android USB device found. Enable USB debugging and accept the prompt.");
+    }
+    const url = this.connectionInfo.usbUrl;
+    const res = await this.adb.openUrlOnDevice(target.serial, url);
+    if (!res.ok) {
+      throw new Error(res.error ?? "Failed to open camera page on phone");
+    }
+    this.broadcastState();
+    return { ok: true, serial: target.serial, url };
+  }
+
   // WebSocket lifecycle handlers
   onWsOpen(_ws: ServerWebSocket<WsClientData>): void {
     // Wait for hello handshake
@@ -707,6 +791,7 @@ export class LensLinkHub {
         decoded.metaB,
         decoded.timestampMs,
         "jpeg",
+        bytes,
       );
     } else if (decoded.type === BinaryFrameType.VideoH264) {
       this.handleIncomingVideoFrame(
@@ -716,6 +801,7 @@ export class LensLinkHub {
         decoded.metaB,
         decoded.timestampMs,
         "h264",
+        bytes,
       );
     } else if (decoded.type === BinaryFrameType.AudioPcm16) {
       const sampleRate = decoded.metaA > 0 ? decoded.metaA * 100 : 48000;
@@ -778,6 +864,11 @@ export class LensLinkHub {
             } catch {
               // ignore
             }
+          }
+          if (this.activeCodec === "h264") {
+            // Ask the camera for a fresh IDR immediately instead of waiting for
+            // the next periodic keyframe interval.
+            this.requestActiveCameraKeyframe();
           }
           return;
         }

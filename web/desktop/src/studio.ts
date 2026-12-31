@@ -7,6 +7,21 @@ import {
 export type Patch = (patch: Partial<CameraControls>) => void;
 export type Action = (path: string, body?: object, success?: string) => Promise<boolean>;
 
+function inspectAnnexB(data: Uint8Array) {
+  // Both Annex-B start codes end in 00 00 01.
+  for (let i = 3; i < data.length; i++) {
+    if (data[i - 1] !== 1 || data[i - 2] !== 0 || data[i - 3] !== 0) continue;
+    const type = data[i] & 0x1f;
+    if (type === 7 && i + 3 < data.length) {
+      const profile = Array.from(data.subarray(i + 1, i + 4), byte => byte.toString(16).padStart(2, "0")).join("");
+      return { isKey: true, codec: `avc1.${profile}` };
+    }
+    if (type === 5) return { isKey: true };
+    if (type === 1) break;
+  }
+  return { isKey: false };
+}
+
 export function useStudio() {
   const [state, setState] = useState<StudioStateSnapshot>();
   const [online, setOnline] = useState(false);
@@ -35,18 +50,12 @@ export function useStudio() {
     let decoding = false;
     let queued: Uint8Array | undefined;
     let h264Decoder: VideoDecoder | null = null;
-    let h264NeedsKey = true;
+    let h264Codec: string | undefined;
 
     const closeH264 = () => {
-      if (h264Decoder) {
-        try {
-          h264Decoder.close();
-        } catch {
-          // ignore
-        }
-        h264Decoder = null;
-      }
-      h264NeedsKey = true;
+      if (h264Decoder && h264Decoder.state !== "closed") h264Decoder.close();
+      h264Decoder = null;
+      h264Codec = undefined;
     };
 
     const reset = () => {
@@ -57,34 +66,19 @@ export function useStudio() {
       setFrame(undefined);
     };
 
-    const isAnnexBKeyFrame = (data: Uint8Array): boolean => {
-      for (let i = 0; i < data.byteLength - 4; i++) {
-        if (data[i] === 0 && data[i + 1] === 0) {
-          let nal = -1;
-          if (data[i + 2] === 1) nal = i + 3;
-          else if (data[i + 2] === 0 && data[i + 3] === 1) nal = i + 4;
-          if (nal >= 0 && nal < data.byteLength) {
-            const t = data[nal]! & 0x1f;
-            if (t === 5 || t === 7) return true;
-          }
-        }
-      }
-      return false;
-    };
-
     function renderH264(payload: Uint8Array, timestampMs: number) {
       if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return;
-      const isKey = isAnnexBKeyFrame(payload);
-      if (h264NeedsKey && !isKey) return;
+      const { isKey, codec } = inspectAnnexB(payload);
+      if (codec && codec !== h264Codec) closeH264();
 
-      const current = generation;
       if (!h264Decoder || h264Decoder.state === "closed") {
+        if (!isKey) return;
         try {
-          h264Decoder = new VideoDecoder({
+          const decoder = new VideoDecoder({
             output: (vf) => {
               try {
                 const target = canvas.current;
-                if (current === generation && target) {
+                if (decoder === h264Decoder && target) {
                   const width = vf.displayWidth || vf.codedWidth;
                   const height = vf.displayHeight || vf.codedHeight;
                   if (target.width !== width) target.width = width;
@@ -101,21 +95,23 @@ export function useStudio() {
               }
             },
             error: () => {
-              closeH264();
+              if (decoder === h264Decoder) closeH264();
             },
           });
+          h264Decoder = decoder;
+          h264Codec = codec ?? "avc1.640032";
           h264Decoder.configure({
-            codec: "avc1.42002a",
+            codec: h264Codec,
+            hardwareAcceleration: "prefer-hardware",
             optimizeForLatency: true,
           });
-          h264NeedsKey = true;
         } catch {
           closeH264();
           return;
         }
       }
 
-      if (h264Decoder.decodeQueueSize > 4 && !isKey) return;
+      if (h264Decoder.decodeQueueSize > 1 && !isKey) return;
       try {
         h264Decoder.decode(
           new EncodedVideoChunk({
@@ -124,7 +120,6 @@ export function useStudio() {
             data: payload,
           }),
         );
-        if (isKey) h264NeedsKey = false;
       } catch {
         closeH264();
       }
@@ -215,6 +210,7 @@ export function useStudio() {
       closed = true;
       generation++;
       queued = undefined;
+      closeH264();
       clearTimeout(watchdog);
       clearTimeout(reconnect);
       socket.current?.close();

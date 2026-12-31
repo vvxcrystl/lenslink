@@ -16,7 +16,7 @@ import java.nio.ByteOrder
  *   bytes 13..  payload
  *
  * JSON messages: hello, welcome, state, telemetry, controls:update, source:select,
- * capabilities, ping, pong, error.
+ * capabilities, keyframe:request, ping, pong, error.
  */
 object Protocol {
     const val BINARY_HEADER_BYTES = 13
@@ -27,6 +27,12 @@ object Protocol {
 
     const val ROLE_CAMERA = "camera"
     const val KIND_ANDROID_NATIVE = "android-native"
+
+    const val MSG_KEYFRAME_REQUEST = "keyframe:request"
+
+    const val DEFAULT_BITRATE_MBPS = 16
+    const val MIN_BITRATE_MBPS = 2
+    const val MAX_BITRATE_MBPS = 50
 
     const val AUDIO_SAMPLE_RATE = 48_000
     const val AUDIO_CHANNELS = 1
@@ -114,6 +120,24 @@ object Protocol {
         length = length,
     )
 
+    /** H.264 Annex-B video frame: type 0x03, metaA = width, metaB = height. */
+    fun encodeVideoH264Frame(
+        timestampMs: Double,
+        width: Int,
+        height: Int,
+        annexB: ByteArray,
+        offset: Int = 0,
+        length: Int = annexB.size - offset,
+    ): ByteArray = encodeFrame(
+        type = FRAME_TYPE_VIDEO_H264,
+        timestampMs = timestampMs,
+        metaA = width and 0xFFFF,
+        metaB = height and 0xFFFF,
+        payload = annexB,
+        offset = offset,
+        length = length,
+    )
+
     data class FrameHeader(
         val type: Int,
         val timestampMs: Double,
@@ -176,6 +200,16 @@ object Protocol {
             .put("ts", ts)
             .toString()
 
+    /** True when [text] is a JSON `keyframe:request` message from the hub. */
+    fun isKeyframeRequest(text: String): Boolean {
+        val type = try {
+            JSONObject(text).optString("type")
+        } catch (_: Exception) {
+            return false
+        }
+        return type == MSG_KEYFRAME_REQUEST
+    }
+
     /** Builds a JSON patch; `null` values become JSON null so fields like `deviceId` can be cleared. */
     fun patch(vararg pairs: Pair<String, Any?>): JSONObject {
         val obj = JSONObject()
@@ -226,6 +260,7 @@ data class CameraCapabilities(
 data class CameraControls(
     val resolution: String = "1080p",
     val fps: Int = 60,
+    val bitrateMbps: Int = Protocol.DEFAULT_BITRATE_MBPS,
     val quality: Double = 0.85,
     val facing: String = "environment",
     val deviceId: String? = null,
@@ -272,6 +307,8 @@ data class CameraControls(
         return CameraControls(
             resolution = resolution,
             fps = patch.intOr("fps", this.fps).coerceIn(1, 120),
+            bitrateMbps = patch.intOr("bitrateMbps", this.bitrateMbps)
+                .coerceIn(Protocol.MIN_BITRATE_MBPS, Protocol.MAX_BITRATE_MBPS),
             quality = patch.doubleOr("quality", this.quality).coerceIn(0.3, 0.98),
             facing = facing,
             deviceId = deviceId,
@@ -303,6 +340,7 @@ data class CameraControls(
         val json = JSONObject()
             .put("resolution", resolution)
             .put("fps", fps)
+            .put("bitrateMbps", bitrateMbps)
             .put("quality", quality)
             .put("facing", facing)
             .put("zoom", zoom)

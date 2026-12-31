@@ -25,6 +25,10 @@ function CameraPanel({ controls: c, patch, active }: Studio) {
       <div className="field">Frame rate <span className="muted">(fps)</span>
         <Segments label="Frame rate" value={c.fps} options={[15, 24, 30, 60]} change={fps => patch({ fps })} />
       </div>
+      <div className="field">Bitrate <span className="muted">(Mbps)</span>
+        <Segments label="Bitrate" value={c.bitrateMbps} options={[4, 8, 16, 24, 35]}
+          change={bitrateMbps => patch({ bitrateMbps })} />
+      </div>
       <Slider label="Quality" min={0.3} max={0.98} step={0.01} value={c.quality}
         display={percent(c.quality)} change={quality => patch({ quality })} />
       <Switch label="Grid overlay" checked={c.gridOverlay} change={gridOverlay => patch({ gridOverlay })}>
@@ -97,12 +101,12 @@ function ImagePanel({ controls: c, patch, state, signal }: Studio) {
 export function useOutputSettings({ state }: Studio) {
   const cam = state?.virtualCam;
   const [selected, setSelected] = useState("");
-  const [format, setFormat] = useState<VirtualCamStatus["pixelFormat"]>();
+  const [format, setFormat] = useState<VirtualCamStatus["pixelFormat"]>("yuv420p");
   const [recordFormat, setRecordFormat] = useState("mp4");
   const devices = cam?.devices.filter(device => device.isLoopback) ?? [];
   const available = devices.filter(device => !device.busy);
   const devicePath = cam?.active ? cam.devicePath : available.find(device => device.path === selected)?.path ?? available[0]?.path;
-  const pixelFormat = cam?.active ? cam.pixelFormat : format ?? cam?.pixelFormat;
+  const pixelFormat = cam?.active ? cam.pixelFormat : format;
   return { devices, devicePath, pixelFormat, recordFormat, setSelected, setFormat, setRecordFormat };
 }
 
@@ -125,12 +129,12 @@ function OutputPanel({ studio: { state, action }, output }: SettingsProps) {
         </option>)}
       </Select>
       <div className="row">Pixel format
-        <Select label="Pixel format" value={pixelFormat} disabled={cam.active} onChange={e => setFormat(e.target.value as typeof pixelFormat)}>
-          <option>yuyv422</option><option>yuv420p</option>
-        </Select>
+        <Segments label="Pixel format" value={pixelFormat} disabled={cam.active}
+          options={["yuv420p", "yuyv422"] as const} change={setFormat} />
       </div>
       {!cam.loopbackLoaded ? <p>Click Virtual cam in the top bar for setup instructions.</p>
         : cam.lastError && <p className="error">{cam.lastError}</p>}
+      <small>If Discord/Vesktop was already open, quit it from the tray and reopen it to see the camera.</small>
     </Section>
     <Section title="Pairing" icon={<ShieldCheck />}>
       <Switch label="Require PIN" checked={connection.pinRequired}

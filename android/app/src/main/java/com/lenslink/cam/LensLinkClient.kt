@@ -47,6 +47,7 @@ class LensLinkClient(
         fun onConnectionState(state: ConnectionState, detail: String)
         fun onMessage(text: String)
         fun onBinaryMessage(bytes: ByteArray) {}
+        fun onKeyframeRequest() {}
     }
 
     private val lock = Any()
@@ -317,6 +318,13 @@ class LensLinkClient(
                 null
             }
             val type = json?.optString("type").orEmpty()
+            if (type == Protocol.MSG_KEYFRAME_REQUEST) {
+                try {
+                    listener.onKeyframeRequest()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Listener failed on keyframe request", e)
+                }
+            }
             if (type == "error") {
                 val message = json?.optString("message").orEmpty().ifBlank {
                     "Desktop hub rejected the connection"

@@ -26,7 +26,8 @@ export const RESOLUTION_MAP: Record<ResolutionPreset, ResolutionDimensions> = {
 export interface CameraControls {
   resolution: ResolutionPreset;
   fps: number; // 15 | 24 | 30 | 60
-  quality: number; // 0.3 .. 0.98 for JPEG / bitrate scalar
+  bitrateMbps: number; // 2 .. 50 Mbps target for hardware H.264 encoder
+  quality: number; // 0.3 .. 0.98 for JPEG fallback / encoder quality scalar
   facing: FacingMode;
   deviceId?: string;
   zoom: number; // 1.0 .. 10.0
@@ -55,7 +56,8 @@ export interface CameraControls {
 export const DEFAULT_CAMERA_CONTROLS: CameraControls = {
   resolution: "1080p",
   fps: 60,
-  quality: 0.72,
+  bitrateMbps: 16,
+  quality: 0.78,
   facing: "environment",
   zoom: 1.0,
   exposureCompensation: 0,
@@ -316,6 +318,9 @@ export type WsMessage =
   | {
       type: "capabilities";
       capabilities: CameraCapabilities;
+    }
+  | {
+      type: "keyframe:request";
     }
   | {
       type: "ping";

@@ -69,7 +69,7 @@ export async function buildConnectionInfo(
   const primaryUrl = useHttps
     ? `https://${host}:${opts.httpsPort}/cam/`
     : `http://${host}:${opts.httpPort}/cam/`;
-  const usbUrl = `http://127.0.0.1:${opts.httpPort}/cam/`;
+  const usbUrl = `http://localhost:${opts.httpPort}/cam/`;
   const qrSvg = await generateQrSvg(primaryUrl);
 
   return {

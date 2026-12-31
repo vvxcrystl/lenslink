@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import type { ServerWebSocket } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,7 +11,29 @@ import {
   type StudioStateSnapshot,
   type WsMessage,
 } from "@lenslink/shared";
+import { LensLinkHub, type WsClientData } from "../src/hub";
 import { startLensLinkServer, type StartedLensLinkServer } from "../src/index";
+
+function waitForWsMessage(ws: WebSocket, type: WsMessage["type"]): Promise<WsMessage> {
+  return new Promise((resolve) => {
+    const onMessage = (ev: MessageEvent) => {
+      if (typeof ev.data !== "string") return;
+      const msg = JSON.parse(ev.data) as WsMessage;
+      if (msg.type === type) {
+        ws.removeEventListener("message", onMessage);
+        resolve(msg);
+      }
+    };
+    ws.addEventListener("message", onMessage);
+  });
+}
+
+function waitForOpen(ws: WebSocket): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve();
+    ws.onerror = (e) => reject(e);
+  });
+}
 
 describe("LensLink server & hub integration", () => {
   let tmpRoot: string;
@@ -142,6 +165,239 @@ describe("LensLink server & hub integration", () => {
 
     studioWs.close();
     cameraWs.close();
+  });
+
+  it("relays H.264 frames and requests an on-demand keyframe when a studio joins", async () => {
+    // Let the previous test's sockets finish disconnecting so the new camera becomes active.
+    const cleanupDeadline = Date.now() + 2000;
+    while (Date.now() < cleanupDeadline) {
+      const stateRes = await fetch(`${baseUrl}/api/state`);
+      const state = (await stateRes.json()) as StudioStateSnapshot;
+      if (state.sources.length === 0) break;
+      await Bun.sleep(10);
+    }
+
+    const studioWs = new WebSocket(wsUrl);
+    const cameraWs = new WebSocket(wsUrl);
+    studioWs.binaryType = "arraybuffer";
+    cameraWs.binaryType = "arraybuffer";
+
+    await Promise.all([waitForOpen(studioWs), waitForOpen(cameraWs)]);
+
+    const cameraMessages: WsMessage[] = [];
+    let onKeyframeRequest: (() => void) | null = null;
+    cameraWs.addEventListener("message", (ev) => {
+      if (typeof ev.data !== "string") return;
+      const msg = JSON.parse(ev.data) as WsMessage;
+      cameraMessages.push(msg);
+      if (msg.type === "keyframe:request") onKeyframeRequest?.();
+    });
+
+    const studioBinary: Uint8Array[] = [];
+    studioWs.addEventListener("message", (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        studioBinary.push(new Uint8Array(ev.data));
+      }
+    });
+
+    const cameraWelcome = waitForWsMessage(cameraWs, "welcome");
+    cameraWs.send(
+      JSON.stringify({
+        type: "hello",
+        role: "camera",
+        name: "H264 Phone Test",
+        kind: "mobile-web",
+      }),
+    );
+    const cw = await cameraWelcome;
+    const sourceId = cw.type === "welcome" ? cw.clientId : "";
+    expect(sourceId).not.toBe("");
+
+    // Annex-B H.264 keyframe (SPS + IDR)
+    const keyframePayload = new Uint8Array([
+      0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+    ]);
+    cameraWs.send(
+      encodeBinaryFrame(
+        BinaryFrameType.VideoH264,
+        1_700_000_000_001,
+        1920,
+        1080,
+        keyframePayload,
+      ),
+    );
+
+    // Ping/pong acts as an ordering barrier: the server has processed the frame.
+    const pong = waitForWsMessage(cameraWs, "pong");
+    cameraWs.send(JSON.stringify({ type: "ping", ts: 1 }));
+    await pong;
+
+    const keyframeCountBeforeJoin = cameraMessages.filter(
+      (m) => m.type === "keyframe:request",
+    ).length;
+
+    const keyframeRequested = new Promise<void>((resolve) => {
+      onKeyframeRequest = () => {
+        if (
+          cameraMessages.filter((m) => m.type === "keyframe:request").length >
+          keyframeCountBeforeJoin
+        ) {
+          resolve();
+        }
+      };
+    });
+
+    const studioWelcome = waitForWsMessage(studioWs, "welcome");
+    studioWs.send(JSON.stringify({ type: "hello", role: "studio" }));
+    await studioWelcome;
+    studioWs.send(JSON.stringify({ type: "source:select", sourceId }));
+
+    await keyframeRequested;
+    expect(
+      cameraMessages.filter((m) => m.type === "keyframe:request").length,
+    ).toBeGreaterThan(keyframeCountBeforeJoin);
+
+    // New H.264 frame after the studio connected must be relayed with metadata intact.
+    const deltaPayload = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x11, 0x22, 0x33]);
+    const deltaTimestamp = 1_700_000_000_002;
+    cameraWs.send(
+      encodeBinaryFrame(
+        BinaryFrameType.VideoH264,
+        deltaTimestamp,
+        1920,
+        1080,
+        deltaPayload,
+      ),
+    );
+
+    const deadline = Date.now() + 2000;
+    let relayed: Uint8Array | undefined;
+    while (Date.now() < deadline) {
+      relayed = studioBinary.find((pkt) => decodeBinaryFrame(pkt)?.timestampMs === deltaTimestamp);
+      if (relayed) break;
+      await Bun.sleep(10);
+    }
+    expect(relayed).toBeDefined();
+    const decoded = decodeBinaryFrame(relayed!);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.type).toBe(BinaryFrameType.VideoH264);
+    expect(decoded!.metaA).toBe(1920);
+    expect(decoded!.metaB).toBe(1080);
+    expect(Array.from(decoded!.payload)).toEqual(Array.from(deltaPayload));
+
+    // Studio joining while H.264 is active also receives the cached keyframe.
+    const cachedKeyframe = studioBinary.some((pkt) => {
+      const frame = decodeBinaryFrame(pkt);
+      return (
+        frame?.type === BinaryFrameType.VideoH264 &&
+        Array.from(frame.payload).join(",") === Array.from(keyframePayload).join(",")
+      );
+    });
+    expect(cachedKeyframe).toBe(true);
+
+    studioWs.close();
+    cameraWs.close();
+  });
+
+  it("forwards the original camera packet to studio sockets without re-encoding (zero-copy)", async () => {
+    const unitRoot = mkdtempSync(path.join(tmpdir(), "lenslink-hub-zero-copy-"));
+    const hub = new LensLinkHub({
+      httpPort: 0,
+      httpsPort: null,
+      tlsEnabled: false,
+      dataDir: path.join(unitRoot, "data"),
+      recordingsDir: path.join(unitRoot, "recordings"),
+      snapshotsDir: path.join(unitRoot, "snapshots"),
+      enableAdbPolling: false,
+    });
+
+    const makeFakeSocket = () => {
+      const sent: Array<string | Uint8Array> = [];
+      const socket = {
+        data: {
+          id: "fake",
+          role: null,
+          sourceId: null,
+          ip: "127.0.0.1",
+          isHttps: false,
+          authenticated: false,
+        } as WsClientData,
+        sent,
+        closed: false,
+        send(payload: string | Uint8Array) {
+          sent.push(payload);
+        },
+        close() {
+          socket.closed = true;
+        },
+      };
+      return socket;
+    };
+
+    try {
+      const camera = makeFakeSocket();
+      const studio = makeFakeSocket();
+      const asWs = (sock: ReturnType<typeof makeFakeSocket>) =>
+        sock as unknown as ServerWebSocket<WsClientData>;
+
+      hub.onWsMessage(
+        asWs(camera),
+        JSON.stringify({ type: "hello", role: "camera", name: "Zero Copy H264" }),
+      );
+      const sourceId = camera.data.sourceId;
+      expect(sourceId).toBeTruthy();
+      expect(hub.getStateSnapshot().activeSourceId).toBe(sourceId);
+
+      const keyframePayload = new Uint8Array([
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+      ]);
+      const keyframePacket = encodeBinaryFrame(
+        BinaryFrameType.VideoH264,
+        1000,
+        1280,
+        720,
+        keyframePayload,
+      );
+      hub.onWsMessage(asWs(camera), keyframePacket);
+
+      hub.onWsMessage(asWs(studio), JSON.stringify({ type: "hello", role: "studio" }));
+
+      const cameraMessages = camera.sent
+        .filter((p): p is string => typeof p === "string")
+        .map((p) => JSON.parse(p) as WsMessage);
+      expect(cameraMessages.some((m) => m.type === "keyframe:request")).toBe(true);
+
+      const studioMessages = studio.sent
+        .filter((p): p is string => typeof p === "string")
+        .map((p) => JSON.parse(p) as WsMessage);
+      expect(studioMessages.some((m) => m.type === "welcome")).toBe(true);
+      const cachedPackets = studio.sent.filter((p): p is Uint8Array => p instanceof Uint8Array);
+      expect(cachedPackets.length).toBeGreaterThanOrEqual(1);
+      const cachedFrame = decodeBinaryFrame(cachedPackets[0]!);
+      expect(cachedFrame?.type).toBe(BinaryFrameType.VideoH264);
+      expect(Array.from(cachedFrame!.payload)).toEqual(Array.from(keyframePayload));
+
+      // Subsequent camera frame must reach the studio as the exact same Uint8Array
+      // (no encodeBinaryFrame re-allocation/copy).
+      const deltaPayload = new Uint8Array([0, 0, 0, 1, 0x41, 0xaa, 0xbb]);
+      const deltaPacket = encodeBinaryFrame(
+        BinaryFrameType.VideoH264,
+        2000,
+        1280,
+        720,
+        deltaPayload,
+      );
+      hub.onWsMessage(asWs(camera), deltaPacket);
+
+      const binarySent = studio.sent.filter((p): p is Uint8Array => p instanceof Uint8Array);
+      expect(binarySent[binarySent.length - 1]).toBe(deltaPacket);
+
+      hub.onWsClose(asWs(studio));
+      hub.onWsClose(asWs(camera));
+    } finally {
+      await hub.shutdown().catch(() => {});
+      rmSync(unitRoot, { recursive: true, force: true });
+    }
   });
 
   it("updates controls and enforces pairing PIN when enabled", async () => {

@@ -7,6 +7,7 @@ import {
   V4L2_LOOPBACK_SYSFS_PATH,
   V4L2_SETUP_COMMAND,
   V4l2VirtualCam,
+  buildOptionalVideoFilterGraph,
   buildVideoFilterGraph,
   parseV4l2Devices,
   type VideoProcess,
@@ -235,6 +236,48 @@ describe("buildVideoFilterGraph", () => {
   });
 });
 
+describe("buildOptionalVideoFilterGraph", () => {
+  test("returns null when source matches target and no transforms are active", () => {
+    expect(
+      buildOptionalVideoFilterGraph(controls(), 1920, 1080, { width: 1920, height: 1080 }),
+    ).toBeNull();
+  });
+
+  test("returns the full graph without matching source dimensions", () => {
+    expect(buildOptionalVideoFilterGraph(controls(), 1920, 1080)).toBe(
+      buildVideoFilterGraph(controls(), 1920, 1080),
+    );
+    expect(
+      buildOptionalVideoFilterGraph(controls(), 1920, 1080, { width: 1280, height: 720 }),
+    ).toBe(buildVideoFilterGraph(controls(), 1920, 1080));
+    expect(
+      buildOptionalVideoFilterGraph(controls(), 1920, 1080, { width: 0, height: 1080 }),
+    ).toBe(buildVideoFilterGraph(controls(), 1920, 1080));
+  });
+
+  test("returns the full graph when any transform or adjustment is active", () => {
+    const matching = { width: 1920, height: 1080 };
+    const transforms: Array<Partial<CameraControls>> = [
+      { mirrorX: true },
+      { flipY: true },
+      { rotation: 90 },
+      { rotation: 180 },
+      { rotation: 270 },
+      { brightness: 0.1 },
+      { contrast: 1.25 },
+      { saturation: 0.5 },
+      { lowLightBoost: true },
+      { sharpness: 0.5 },
+    ];
+    for (const transform of transforms) {
+      const adjusted = controls(transform);
+      expect(buildOptionalVideoFilterGraph(adjusted, 1920, 1080, matching)).toBe(
+        buildVideoFilterGraph(adjusted, 1920, 1080),
+      );
+    }
+  });
+});
+
 describe("parseV4l2Devices", () => {
   test("parses labels, drivers, paths, and loopback flags", () => {
     const devices = parseV4l2Devices(SAMPLE_DEVICES);
@@ -342,7 +385,7 @@ describe("V4l2VirtualCam status and detection", () => {
       width: 1920,
       height: 1080,
       fps: 60,
-      pixelFormat: "yuyv422",
+      pixelFormat: "yuv420p",
       loopbackLoaded: false,
       devices: [],
       lastError: null,
@@ -456,7 +499,7 @@ describe("V4l2VirtualCam start, writeFrame, and stop", () => {
     await cam.stop();
   });
 
-  test("start defaults to 1080p60 yuyv422 and prefers the LensLink device", async () => {
+  test("start defaults to 1080p60 yuv420p and prefers the LensLink device", async () => {
     const deviceList = `Dummy video device (0x0000) (platform:v4l2loopback-001):
 \t/dev/video11
 
@@ -469,10 +512,59 @@ LensLink Camera (platform:v4l2loopback-000):
     expect(status.width).toBe(1920);
     expect(status.height).toBe(1080);
     expect(status.fps).toBe(60);
-    expect(status.pixelFormat).toBe("yuyv422");
+    expect(status.pixelFormat).toBe("yuv420p");
     expect(spawned[0]!.args).toContain("-r");
     expect(spawned[0]!.args[spawned[0]!.args.indexOf("-r") + 1]).toBe("60");
     expect(spawned[0]!.args[spawned[0]!.args.length - 1]).toBe("/dev/video10");
+    await cam.stop();
+  });
+
+  test("start omits -vf when source dimensions match the target and no transforms are active", async () => {
+    const { cam, spawned } = createTestCam();
+    const status = await cam.start({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      inputCodec: "h264",
+    });
+
+    expect(spawned[0]!.args).toEqual([
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-threads",
+      "0",
+      "-probesize",
+      "32768",
+      "-analyzeduration",
+      "0",
+      "-f",
+      "h264",
+      "-i",
+      "pipe:0",
+      "-fps_mode",
+      "passthrough",
+      "-pix_fmt",
+      "yuv420p",
+      "-f",
+      "v4l2",
+      "/dev/video10",
+    ]);
+    expect(status.pixelFormat).toBe("yuv420p");
+    await cam.stop();
+  });
+
+  test("start keeps -vf when source dimensions differ from the target", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.start({
+      controls: controls({ resolution: "720p" }),
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    });
+
+    const args = spawned[0]!.args;
+    const vfIndex = args.indexOf("-vf");
+    expect(vfIndex).toBeGreaterThan(-1);
+    expect(args[vfIndex + 1]).toContain("scale=1280:720:force_original_aspect_ratio=decrease");
     await cam.stop();
   });
 
@@ -535,7 +627,7 @@ DroidCam Video (platform:v4l2loopback-000):
     await camWithNoStdin.stop();
   });
 
-  test("writeFrame writes accepted frames to stdin and flushes", async () => {
+  test("writeFrame writes accepted frames to stdin without calling flush", async () => {
     const { cam, spawned } = createTestCam();
     await cam.start();
     const frameA = new Uint8Array([1, 2, 3, 4]);
@@ -548,12 +640,11 @@ DroidCam Video (platform:v4l2loopback-000):
     expect(handle.stdinState.writes).toHaveLength(2);
     expect(Array.from(handle.stdinState.writes[0]!)).toEqual([1, 2, 3, 4]);
     expect(Array.from(handle.stdinState.writes[1]!)).toEqual([5, 6, 7]);
-    expect(handle.stdinState.flushes).toBe(2);
+    expect(handle.stdinState.flushes).toBe(0);
     await cam.stop();
   });
 
-  test("writeFrame drops frames while stdin is backpressured and resumes after drain", async () => {
-    let resolveFlush!: (value: number) => void;
+  test("writeFrame stays unbackpressured when flush would return a pending promise", async () => {
     let flushCalls = 0;
     const writes: Uint8Array[] = [];
     const { stdin } = createFakeStdin({
@@ -563,12 +654,7 @@ DroidCam Video (platform:v4l2loopback-000):
       },
       flush() {
         flushCalls += 1;
-        if (flushCalls === 1) {
-          return new Promise<number>((resolve) => {
-            resolveFlush = resolve;
-          });
-        }
-        return 0;
+        return new Promise<number>(() => {});
       },
     });
     const handle = createFakeProcess({ stdin });
@@ -582,14 +668,9 @@ DroidCam Video (platform:v4l2loopback-000):
 
     const frame = new Uint8Array([9, 8, 7]);
     expect(cam.writeFrame(frame)).toBe(true);
-    expect(cam.writeFrame(frame)).toBe(false);
-    expect(writes).toHaveLength(1);
-
-    resolveFlush(0);
-    await Promise.resolve();
-    await Promise.resolve();
     expect(cam.writeFrame(frame)).toBe(true);
     expect(writes).toHaveLength(2);
+    expect(flushCalls).toBe(0);
     await cam.stop();
   });
 
@@ -657,7 +738,7 @@ DroidCam Video (platform:v4l2loopback-000):
       },
       {
         name: "large buffer",
-        stdin: createFakeStdin({ writableLength: 8 * 1024 * 1024 }).stdin,
+        stdin: createFakeStdin({ writableLength: 2 * 1024 * 1024 + 1 }).stdin,
       },
       {
         name: "ended",
@@ -703,6 +784,21 @@ DroidCam Video (platform:v4l2loopback-000):
       }
       await cam.stop();
     }
+  });
+
+  test("writeFrame accepts stdin buffers at the 2 MiB limit", async () => {
+    const { stdin, state } = createFakeStdin({ writableLength: 2 * 1024 * 1024 });
+    const handle = createFakeProcess({ stdin });
+    const cam = new V4l2VirtualCam({
+      pathExists: () => true,
+      listDevices: async () => SAMPLE_DEVICES,
+      spawn: () => handle.proc,
+      stopTimeoutMs: 50,
+    });
+    await cam.start();
+    expect(cam.writeFrame(new Uint8Array([1, 2, 3]))).toBe(true);
+    expect(state.writes).toHaveLength(1);
+    await cam.stop();
   });
 
   test("stop ends stdin, kills ffmpeg, and clears active state", async () => {
@@ -858,7 +954,33 @@ describe("V4l2VirtualCam updateControls", () => {
     expect(spawned).toHaveLength(3);
     await cam.setInputCodec("h264");
     expect(spawned).toHaveLength(4);
-    expect(spawned[3]!.args).toContain("h264");
+    const h264Args = spawned[3]!.args;
+    expect(h264Args).toEqual([
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-threads",
+      "0",
+      "-probesize",
+      "32768",
+      "-analyzeduration",
+      "0",
+      "-f",
+      "h264",
+      "-i",
+      "pipe:0",
+      "-fps_mode",
+      "passthrough",
+      "-vf",
+      buildVideoFilterGraph(controls({ sharpness: 0.5, brightness: 0.1 }), 1920, 1080),
+      "-pix_fmt",
+      "yuv420p",
+      "-f",
+      "v4l2",
+      "/dev/video10",
+    ]);
+    expect(h264Args).not.toContain("nobuffer");
+    expect(h264Args).not.toContain("low_delay");
     await cam.stop();
   });
 
@@ -895,6 +1017,90 @@ describe("V4l2VirtualCam updateControls", () => {
     );
     expect(cam.getStatus().active).toBe(false);
     expect(cam.getStatus().lastError).toContain(V4L2_SETUP_COMMAND);
+  });
+});
+
+describe("V4l2VirtualCam setSourceDimensions", () => {
+  test("restarts once when source dimensions start matching the target, then again when they stop matching", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.start();
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.args).toContain("-vf");
+
+    await cam.setSourceDimensions(1920, 1080);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]!.args).not.toContain("-vf");
+    expect(spawned[1]!.args).toContain("yuv420p");
+    expect(spawned[0]!.handle.stdinState.ended).toBe(true);
+
+    await cam.setSourceDimensions(1920, 1080);
+    expect(spawned).toHaveLength(2);
+
+    await cam.setSourceDimensions(1280, 720);
+    expect(spawned).toHaveLength(3);
+    const vfIndex = spawned[2]!.args.indexOf("-vf");
+    expect(vfIndex).toBeGreaterThan(-1);
+    expect(spawned[2]!.args[vfIndex + 1]).toContain(
+      "scale=1920:1080:force_original_aspect_ratio=decrease",
+    );
+    await cam.stop();
+  });
+
+  test("does not restart when dimensions change without changing the filter requirement", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.start();
+    await cam.setSourceDimensions(1280, 720);
+    expect(spawned).toHaveLength(1);
+    await cam.setSourceDimensions(640, 480);
+    expect(spawned).toHaveLength(1);
+    await cam.stop();
+  });
+
+  test("stores source dimensions while inactive for the next start", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.setSourceDimensions(1920, 1080);
+    expect(spawned).toHaveLength(0);
+    await cam.start();
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.args).not.toContain("-vf");
+    await cam.stop();
+  });
+
+  test("restores filters when source dimensions are cleared with invalid values", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.start({ sourceWidth: 1920, sourceHeight: 1080 });
+    expect(spawned[0]!.args).not.toContain("-vf");
+
+    await cam.setSourceDimensions(0, 0);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]!.args).toContain("-vf");
+    await cam.stop();
+  });
+
+  test("toggles zero-filter passthrough with transforms and keeps source dimensions across codec changes", async () => {
+    const { cam, spawned } = createTestCam();
+    await cam.start({ sourceWidth: 1920, sourceHeight: 1080 });
+    expect(spawned[0]!.args).not.toContain("-vf");
+
+    await cam.updateControls(controls({ mirrorX: true }));
+    expect(spawned).toHaveLength(2);
+    const vfIndex = spawned[1]!.args.indexOf("-vf");
+    expect(vfIndex).toBeGreaterThan(-1);
+    expect(spawned[1]!.args[vfIndex + 1]).toContain("hflip");
+
+    await cam.updateControls(controls({ mirrorX: false }));
+    expect(spawned).toHaveLength(3);
+    expect(spawned[2]!.args).not.toContain("-vf");
+
+    await cam.setInputCodec("h264");
+    expect(spawned).toHaveLength(4);
+    expect(spawned[3]!.args).toContain("h264");
+    expect(spawned[3]!.args).not.toContain("-vf");
+
+    await cam.setInputCodec("mjpeg");
+    expect(spawned).toHaveLength(5);
+    expect(spawned[4]!.args).not.toContain("-vf");
+    await cam.stop();
   });
 });
 

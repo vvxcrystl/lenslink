@@ -69,6 +69,11 @@ function Toggle({ label, value, change }: {
 
 function Settings({ camera, close }: { camera: Camera; close: () => void }) {
   const { controls: c, capabilities: hw, update } = camera;
+  const bitrates = [2, 4, 6, 8, 10, 12, 16, 18, 20, 24, 30, 35, 40, 50];
+  if (!bitrates.includes(c.bitrateMbps)) {
+    bitrates.push(c.bitrateMbps);
+    bitrates.sort((a, b) => a - b);
+  }
   return <Sheet title="Camera settings" close={close}>
     <label className="row">Lens
       <select value={c.deviceId || c.facing} onChange={e => {
@@ -92,6 +97,11 @@ function Settings({ camera, close }: { camera: Camera; close: () => void }) {
     <label className="row">Frame rate
       <select value={c.fps} onChange={e => update({ fps: Number(e.target.value) })}>
         {[15, 24, 30, 60].map(fps => <option key={fps} value={fps}>{fps} fps</option>)}
+      </select>
+    </label>
+    <label className="row">Bitrate
+      <select value={c.bitrateMbps} onChange={e => update({ bitrateMbps: Number(e.target.value) })}>
+        {bitrates.map(rate => <option key={rate} value={rate}>{rate} Mbps</option>)}
       </select>
     </label>
     <Slider label="JPEG quality" value={c.quality} display={Math.round(c.quality * 100) + "%"}
@@ -137,7 +147,8 @@ function Blackout({ wake }: { wake: () => void }) {
 
 export function App() {
   const camera = useCamera();
-  const { controls: c, capabilities: hw, status, active, live, update, cameraError, audioError, notice } = camera;
+  const { controls: c, capabilities: hw, status, active, live, update, cameraError, audioError, notice,
+    encoder, frameRate } = camera;
   const [settings, setSettings] = useState(false);
   const muted = !c.audioEnabled || c.audioMuted;
   const sleeping = live && c.blackoutScreen;
@@ -182,8 +193,12 @@ export function App() {
       {!pairing && (notice || audioError) && <button role="alert" className="glass alert"
         onClick={notice ? camera.dismiss : camera.retryAudio}>{notice || audioError}{notice && <X size={17} />}</button>}
       <div className="readouts flex items-center justify-between gap-2">
-        <button className="glass flex items-center gap-2 px-3" onClick={() => setSettings(true)}>
-          {c.resolution}<span className="h-3 w-px bg-white/30" />{c.fps} fps
+        <button className="glass flex flex-col items-center justify-center whitespace-nowrap px-3 leading-tight"
+          onClick={() => setSettings(true)}>
+          <span>{c.resolution} · {frameRate == null ? c.fps + " fps target" : Math.round(frameRate * 10) / 10 + " fps"}</span>
+          {live && encoder && <span className="accent text-[11px]" title={encoder.codec}>
+            {encoder.bitrateMbps == null ? encoder.codec : `H.264 · ${encoder.bitrateMbps} Mbps`}
+          </span>}
         </button>
         <button aria-label="Framing grid" aria-pressed={c.gridOverlay} className="glass icon grid-toggle"
           onClick={() => update({ gridOverlay: !c.gridOverlay })}><Grid3X3 size={17} /></button>

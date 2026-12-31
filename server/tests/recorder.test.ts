@@ -266,6 +266,128 @@ describe("MediaRecorderService recording", () => {
     expect(final.filePath).toBe(started.filePath);
   });
 
+  test("stream-copies a real H.264 stream into a valid MP4", async () => {
+    const encoded = spawnSync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x240:rate=30:duration=0.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "h264",
+        "-",
+      ],
+      { maxBuffer: 20 * 1024 * 1024 },
+    );
+    expect(encoded.status).toBe(0);
+    const h264 = new Uint8Array(encoded.stdout);
+    expect(h264.byteLength).toBeGreaterThan(0);
+
+    const service = new MediaRecorderService({ recordingsDir, snapshotsDir });
+    const started = await service.startRecording({
+      format: "mp4",
+      fps: 30,
+      inputCodec: "h264",
+    });
+    expect(started.active).toBe(true);
+    expect(started.format).toBe("mp4");
+    expect(started.filePath!.endsWith(".mp4")).toBe(true);
+
+    for (let offset = 0; offset < h264.byteLength; offset += 4096) {
+      const chunk = h264.subarray(offset, offset + 4096);
+      while (!service.writeFrame(chunk)) {
+        await Bun.sleep(5);
+      }
+    }
+
+    const final = await service.stopRecording();
+    expect(final.active).toBe(false);
+    expect(final.bytesWritten).toBeGreaterThan(0);
+    expect(existsSync(final.filePath!)).toBe(true);
+
+    const file = readFileSync(final.filePath!);
+    expect(file.byteLength).toBe(final.bytesWritten);
+    expect(file.subarray(4, 8).toString("ascii")).toBe("ftyp");
+
+    const probe = spawnSync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,pix_fmt,width,height",
+        "-of",
+        "json",
+        final.filePath!,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(probe.status).toBe(0);
+    const stream = JSON.parse(probe.stdout).streams?.[0];
+    expect(stream?.codec_name).toBe("h264");
+    expect(stream?.width).toBe(320);
+    expect(stream?.height).toBe(240);
+  }, 20000);
+
+  test("records a real H.264 stream into WebM with libvpx", async () => {
+    const encoded = spawnSync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=30:duration=0.3",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "h264",
+        "-",
+      ],
+      { maxBuffer: 20 * 1024 * 1024 },
+    );
+    expect(encoded.status).toBe(0);
+    const h264 = new Uint8Array(encoded.stdout);
+
+    const service = new MediaRecorderService({ recordingsDir, snapshotsDir });
+    await service.startRecording({ format: "webm", fps: 30, inputCodec: "h264" });
+    for (let offset = 0; offset < h264.byteLength; offset += 4096) {
+      const chunk = h264.subarray(offset, offset + 4096);
+      while (!service.writeFrame(chunk)) {
+        await Bun.sleep(5);
+      }
+    }
+
+    const final = await service.stopRecording();
+    expect(final.active).toBe(false);
+    expect(final.format).toBe("webm");
+    expect(final.bytesWritten).toBeGreaterThan(0);
+    const file = readFileSync(final.filePath!);
+    expect(Array.from(file.subarray(0, 4))).toEqual([0x1a, 0x45, 0xdf, 0xa3]);
+  }, 20000);
+
   test("records a WebM with libvpx", async () => {
     const service = new MediaRecorderService({ recordingsDir, snapshotsDir });
     const jpeg = sampleJpeg();

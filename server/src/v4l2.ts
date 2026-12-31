@@ -17,7 +17,7 @@ export const V4L2_LOOPBACK_SYSFS_PATH = "/sys/module/v4l2loopback";
 
 export const LOW_LIGHT_BOOST_LIFT = 0.12;
 
-const MAX_STDIN_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_STDIN_BUFFER_BYTES = 2 * 1024 * 1024;
 const DEFAULT_STOP_TIMEOUT_MS = 1500;
 const LOOPBACK_NAME_PATTERN = /v4l2loopback|slopcam|lenslink|droidcam|dummy video device/i;
 
@@ -47,11 +47,18 @@ export interface V4l2VirtualCamOptions {
   stopTimeoutMs?: number;
 }
 
+export interface VideoDimensions {
+  width: number;
+  height: number;
+}
+
 export interface StartVirtualCamOptions {
   devicePath?: string;
   pixelFormat?: PixelFormat;
   controls?: CameraControls;
   inputCodec?: InputCodec;
+  sourceWidth?: number;
+  sourceHeight?: number;
 }
 
 interface Pipeline {
@@ -63,7 +70,7 @@ interface Pipeline {
   fps: number;
   pixelFormat: PixelFormat;
   inputCodec: InputCodec;
-  filterGraph: string;
+  filterGraph: string | null;
   stopping: boolean;
   backpressured: boolean;
   writeError: string | null;
@@ -114,6 +121,36 @@ function formatNumber(value: number): string {
   return String(Object.is(rounded, -0) ? 0 : rounded);
 }
 
+function normalizeSourceDimensions(
+  width: number | undefined,
+  height: number | undefined,
+): VideoDimensions | null {
+  if (typeof width !== "number" || typeof height !== "number") return null;
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+  const normalizedWidth = Math.round(width);
+  const normalizedHeight = Math.round(height);
+  if (normalizedWidth <= 0 || normalizedHeight <= 0) return null;
+  return { width: normalizedWidth, height: normalizedHeight };
+}
+
+function normalizeControls(controls: CameraControls) {
+  const rawBrightness = Number.isFinite(controls.brightness) ? controls.brightness : 0;
+  const rawContrast = Number.isFinite(controls.contrast) ? controls.contrast : 1;
+  const rawSaturation = Number.isFinite(controls.saturation) ? controls.saturation : 1;
+  const rawSharpness = Number.isFinite(controls.sharpness) ? controls.sharpness : 0;
+  const lift = controls.lowLightBoost ? LOW_LIGHT_BOOST_LIFT : 0;
+  return {
+    brightness: clamp(rawBrightness + lift, -1, 1),
+    contrast: clamp(rawContrast, 0.5, 2),
+    saturation: clamp(rawSaturation, 0, 2),
+    sharpness: clamp(rawSharpness, 0, 2),
+  };
+}
+
+function hasActiveRotation(controls: CameraControls): boolean {
+  return controls.rotation === 90 || controls.rotation === 180 || controls.rotation === 270;
+}
+
 export function buildVideoFilterGraph(
   controls: CameraControls,
   width: number,
@@ -138,21 +175,13 @@ export function buildVideoFilterGraph(
       break;
   }
 
-  const rawBrightness = Number.isFinite(controls.brightness) ? controls.brightness : 0;
-  const rawContrast = Number.isFinite(controls.contrast) ? controls.contrast : 1;
-  const rawSaturation = Number.isFinite(controls.saturation) ? controls.saturation : 1;
-  const lift = controls.lowLightBoost ? LOW_LIGHT_BOOST_LIFT : 0;
-  const brightness = clamp(rawBrightness + lift, -1, 1);
-  const contrast = clamp(rawContrast, 0.5, 2);
-  const saturation = clamp(rawSaturation, 0, 2);
+  const { brightness, contrast, saturation, sharpness } = normalizeControls(controls);
   if (brightness !== 0 || contrast !== 1 || saturation !== 1) {
     filters.push(
       `eq=brightness=${formatNumber(brightness)}:contrast=${formatNumber(contrast)}:saturation=${formatNumber(saturation)}`,
     );
   }
 
-  const rawSharpness = Number.isFinite(controls.sharpness) ? controls.sharpness : 0;
-  const sharpness = clamp(rawSharpness, 0, 2);
   if (sharpness > 0) {
     filters.push(`unsharp=5:5:${formatNumber(sharpness)}:5:5:0`);
   }
@@ -165,6 +194,32 @@ export function buildVideoFilterGraph(
   );
 
   return filters.join(",");
+}
+
+export function buildOptionalVideoFilterGraph(
+  controls: CameraControls,
+  width: number,
+  height: number,
+  sourceDims?: Partial<VideoDimensions> | null,
+): string | null {
+  const targetWidth = Math.max(1, Math.round(Number.isFinite(width) ? width : 1920));
+  const targetHeight = Math.max(1, Math.round(Number.isFinite(height) ? height : 1080));
+  const source = normalizeSourceDimensions(sourceDims?.width, sourceDims?.height);
+  const { brightness, contrast, saturation, sharpness } = normalizeControls(controls);
+  const needsFilter =
+    controls.mirrorX ||
+    controls.flipY ||
+    hasActiveRotation(controls) ||
+    brightness !== 0 ||
+    contrast !== 1 ||
+    saturation !== 1 ||
+    sharpness > 0 ||
+    source === null ||
+    source.width !== targetWidth ||
+    source.height !== targetHeight;
+
+  if (!needsFilter) return null;
+  return buildVideoFilterGraph(controls, width, height);
 }
 
 export function parseV4l2Devices(listOutput: string): V4l2DeviceInfo[] {
@@ -244,14 +299,25 @@ function waitForDone(done: Promise<void>, timeoutMs: number): Promise<boolean> {
 
 function buildFfmpegArgs(
   controls: CameraControls,
-  filterGraph: string,
+  filterGraph: string | null,
   pixelFormat: PixelFormat,
   devicePath: string,
   inputCodec: InputCodec = "mjpeg",
 ): string[] {
   const inputArgs =
     inputCodec === "h264"
-      ? ["-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough"]
+      ? [
+          "-probesize",
+          "32768",
+          "-analyzeduration",
+          "0",
+          "-f",
+          "h264",
+          "-i",
+          "pipe:0",
+          "-fps_mode",
+          "passthrough",
+        ]
       : [
           "-f",
           "image2pipe",
@@ -270,8 +336,7 @@ function buildFfmpegArgs(
     "-threads",
     "0",
     ...inputArgs,
-    "-vf",
-    filterGraph,
+    ...(filterGraph ? ["-vf", filterGraph] : []),
     "-pix_fmt",
     pixelFormat,
     "-f",
@@ -290,8 +355,9 @@ export class V4l2VirtualCam {
 
   private pipeline: Pipeline | null = null;
   private currentControls: CameraControls = { ...DEFAULT_CAMERA_CONTROLS };
-  private pixelFormat: PixelFormat = "yuyv422";
+  private pixelFormat: PixelFormat = "yuv420p";
   private inputCodec: InputCodec = "mjpeg";
+  private sourceDimensions: VideoDimensions | null = null;
   private loopbackLoaded = false;
   private devices: V4l2DeviceInfo[] = [];
   private lastError: string | null = null;
@@ -383,8 +449,12 @@ export class V4l2VirtualCam {
         ...DEFAULT_CAMERA_CONTROLS,
         ...(opts.controls ?? {}),
       };
-      const pixelFormat: PixelFormat = opts.pixelFormat ?? this.pixelFormat ?? "yuyv422";
+      const pixelFormat: PixelFormat = opts.pixelFormat ?? this.pixelFormat ?? "yuv420p";
       const inputCodec: InputCodec = opts.inputCodec ?? this.inputCodec ?? "mjpeg";
+      const sourceDimensions =
+        opts.sourceWidth !== undefined || opts.sourceHeight !== undefined
+          ? normalizeSourceDimensions(opts.sourceWidth, opts.sourceHeight)
+          : this.sourceDimensions;
       const dims = RESOLUTION_MAP[controls.resolution] ?? RESOLUTION_MAP["1080p"];
 
       const status = await this.detect();
@@ -418,7 +488,12 @@ export class V4l2VirtualCam {
         devicePath = preferred.path;
       }
 
-      const filterGraph = buildVideoFilterGraph(controls, dims.width, dims.height);
+      const filterGraph = buildOptionalVideoFilterGraph(
+        controls,
+        dims.width,
+        dims.height,
+        sourceDimensions,
+      );
       const args = buildFfmpegArgs(controls, filterGraph, pixelFormat, devicePath, inputCodec);
 
       let proc: VideoProcess;
@@ -448,6 +523,7 @@ export class V4l2VirtualCam {
       this.currentControls = controls;
       this.pixelFormat = pixelFormat;
       this.inputCodec = inputCodec;
+      this.sourceDimensions = sourceDimensions;
       this.lastError = null;
 
       const stderrPromise = proc.stderr
@@ -528,24 +604,6 @@ export class V4l2VirtualCam {
       }
       if (written === false) return false;
       if (typeof written === "number" && written <= 0) return false;
-
-      if (typeof stdin.flush === "function") {
-        const flushed = stdin.flush();
-        if (flushed instanceof Promise) {
-          handle.backpressured = true;
-          void flushed.then(
-            () => {
-              handle.backpressured = false;
-            },
-            (error) => {
-              handle.backpressured = false;
-              handle.writeError = errorMessage(error);
-            },
-          );
-        } else if (typeof flushed === "number" && flushed < 0) {
-          return false;
-        }
-      }
       return true;
     } catch (error) {
       handle.writeError = errorMessage(error);
@@ -569,6 +627,37 @@ export class V4l2VirtualCam {
     });
   }
 
+  setSourceDimensions(width: number, height: number): Promise<void> {
+    return this.enqueue(async () => {
+      const next = normalizeSourceDimensions(width, height);
+      const current = this.sourceDimensions;
+      if (next?.width === current?.width && next?.height === current?.height) {
+        return;
+      }
+      this.sourceDimensions = next;
+
+      const previous = this.pipeline;
+      if (!previous || previous.stopping) return;
+
+      const nextGraph = buildOptionalVideoFilterGraph(
+        previous.controls,
+        previous.width,
+        previous.height,
+        next,
+      );
+      if (nextGraph === previous.filterGraph) return;
+
+      await this.startLocked({
+        devicePath: previous.devicePath,
+        pixelFormat: previous.pixelFormat,
+        controls: previous.controls,
+        inputCodec: previous.inputCodec,
+        sourceWidth: next?.width,
+        sourceHeight: next?.height,
+      });
+    });
+  }
+
   updateControls(controls: CameraControls): Promise<void> {
     return this.enqueue(() => this.updateControlsLocked(controls));
   }
@@ -578,7 +667,12 @@ export class V4l2VirtualCam {
     const next: CameraControls = { ...base, ...controls };
     const previous = this.pipeline;
     const dims = RESOLUTION_MAP[next.resolution] ?? RESOLUTION_MAP["1080p"];
-    const nextGraph = buildVideoFilterGraph(next, dims.width, dims.height);
+    const nextGraph = buildOptionalVideoFilterGraph(
+      next,
+      dims.width,
+      dims.height,
+      this.sourceDimensions,
+    );
     this.currentControls = next;
 
     if (!previous) return;
@@ -594,6 +688,7 @@ export class V4l2VirtualCam {
       devicePath: previous.devicePath,
       pixelFormat: previous.pixelFormat,
       controls: next,
+      inputCodec: previous.inputCodec,
     });
   }
 
