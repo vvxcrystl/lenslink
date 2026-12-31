@@ -78,8 +78,10 @@ export class LensLinkHub {
   private connectionInfo: ConnectionInfo;
 
   private lastFrameJpeg: Uint8Array | null = null;
+  private lastH264Keyframe: Uint8Array | null = null;
   private lastFrameWidth = 0;
   private lastFrameHeight = 0;
+  private activeCodec: "jpeg" | "h264" = "jpeg";
   private userDisabledVirtualCam = false;
 
   // Telemetry accumulators (reset every 1s window)
@@ -218,6 +220,7 @@ export class LensLinkHub {
       latencyMs,
       width: this.lastFrameWidth,
       height: this.lastFrameHeight,
+      codec: this.activeCodec,
       framesReceived: this.totalFramesReceived,
       framesDropped: this.totalFramesDropped,
       audioLevel,
@@ -337,8 +340,10 @@ export class LensLinkHub {
 
   private clearFrameCache(): void {
     this.lastFrameJpeg = null;
+    this.lastH264Keyframe = null;
     this.lastFrameWidth = 0;
     this.lastFrameHeight = 0;
+    this.activeCodec = "jpeg";
     this.telemetry.audioLevel = 0;
     this.windowAudioFrames = 0;
   }
@@ -399,16 +404,38 @@ export class LensLinkHub {
     this.broadcastState();
   }
 
+  private isH264KeyFrame(data: Uint8Array): boolean {
+    for (let i = 0; i < data.byteLength - 4; i++) {
+      if (data[i] === 0 && data[i + 1] === 0) {
+        let nalIndex = -1;
+        if (data[i + 2] === 1) nalIndex = i + 3;
+        else if (data[i + 2] === 0 && data[i + 3] === 1) nalIndex = i + 4;
+        if (nalIndex >= 0 && nalIndex < data.byteLength) {
+          const nalType = data[nalIndex]! & 0x1f;
+          if (nalType === 5 || nalType === 7) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private handleIncomingVideoFrame(
     sourceId: string,
-    jpeg: Uint8Array,
+    payload: Uint8Array,
     width: number,
     height: number,
     timestampMs: number,
+    codec: "jpeg" | "h264" = "jpeg",
   ): void {
     if (sourceId !== this.activeSourceId) return;
 
-    this.lastFrameJpeg = jpeg;
+    this.activeCodec = codec;
+    if (codec === "jpeg") {
+      this.lastFrameJpeg = payload;
+    } else if (this.isH264KeyFrame(payload)) {
+      this.lastH264Keyframe = payload;
+    }
+
     const dimsChanged =
       (width > 0 && width !== this.lastFrameWidth) ||
       (height > 0 && height !== this.lastFrameHeight);
@@ -426,7 +453,7 @@ export class LensLinkHub {
 
     this.totalFramesReceived++;
     this.windowFrames++;
-    this.windowBytes += jpeg.byteLength;
+    this.windowBytes += payload.byteLength;
 
     const now = Date.now();
     const delta = now - timestampMs;
@@ -435,25 +462,29 @@ export class LensLinkHub {
       this.windowLatencyCount++;
     }
 
-    // Feed Linux V4L2 virtual camera if active
+    // Feed Linux V4L2 virtual camera if active (auto-matching mjpeg vs h264 input)
     if (this.v4l2.getStatus().active) {
-      const ok = this.v4l2.writeFrame(jpeg);
+      const targetInputCodec = codec === "h264" ? "h264" : "mjpeg";
+      void this.v4l2.setInputCodec(targetInputCodec).catch(() => {});
+      const ok = this.v4l2.writeFrame(payload);
       if (!ok) this.totalFramesDropped++;
     }
 
-    // Feed local recorder if active
-    if (this.recorder.getRecordingStatus().active) {
-      this.recorder.writeFrame(jpeg);
+    // Feed local recorder if active (MJPEG frames)
+    if (codec === "jpeg" && this.recorder.getRecordingStatus().active) {
+      this.recorder.writeFrame(payload);
     }
 
     // Relay binary frame to connected desktop studio clients
     if (this.studioClients.size > 0) {
+      const frameType =
+        codec === "h264" ? BinaryFrameType.VideoH264 : BinaryFrameType.VideoJpeg;
       const packet = encodeBinaryFrame(
-        BinaryFrameType.VideoJpeg,
+        frameType,
         timestampMs,
         this.lastFrameWidth,
         this.lastFrameHeight,
-        jpeg,
+        payload,
       );
       for (const ws of this.studioClients) {
         try {
@@ -675,6 +706,16 @@ export class LensLinkHub {
         decoded.metaA,
         decoded.metaB,
         decoded.timestampMs,
+        "jpeg",
+      );
+    } else if (decoded.type === BinaryFrameType.VideoH264) {
+      this.handleIncomingVideoFrame(
+        ws.data.sourceId,
+        decoded.payload,
+        decoded.metaA,
+        decoded.metaB,
+        decoded.timestampMs,
+        "h264",
       );
     } else if (decoded.type === BinaryFrameType.AudioPcm16) {
       const sampleRate = decoded.metaA > 0 ? decoded.metaA * 100 : 48000;
@@ -723,6 +764,21 @@ export class LensLinkHub {
             clientId: ws.data.id,
             state: this.getStateSnapshot(),
           });
+          if (this.activeCodec === "h264" && this.lastH264Keyframe) {
+            try {
+              ws.send(
+                encodeBinaryFrame(
+                  BinaryFrameType.VideoH264,
+                  Date.now(),
+                  this.lastFrameWidth,
+                  this.lastFrameHeight,
+                  this.lastH264Keyframe,
+                ),
+              );
+            } catch {
+              // ignore
+            }
+          }
           return;
         }
 

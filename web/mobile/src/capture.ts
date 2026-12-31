@@ -22,7 +22,9 @@ type Hardware = {
 export function videoConstraints(c: CameraControls): MediaTrackConstraints {
   const { width, height } = RESOLUTION_MAP[c.resolution];
   return {
-    width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: c.fps },
+    width: { ideal: width },
+    height: { ideal: height },
+    frameRate: { ideal: c.fps, min: Math.min(30, c.fps) },
     ...(c.deviceId ? { deviceId: { exact: c.deviceId } } : { facingMode: { ideal: c.facing } }),
   };
 }
@@ -89,12 +91,13 @@ export async function applyCamera(track: MediaStreamTrack, c: CameraControls) {
   if (advanced.length) await track.applyConstraints({ advanced });
 }
 
-const canSend = (ws: WebSocket) => ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 512 * 1024;
+const canSend = (ws: WebSocket) =>
+  ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 2 * 1024 * 1024;
 
-export function sendVideo(video: HTMLVideoElement, ws: WebSocket, controls: () => CameraControls) {
+function sendVideoJpeg(video: HTMLVideoElement, ws: WebSocket, controls: () => CameraControls) {
   const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d", { alpha: false })!;
-  let busy = false;
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true })!;
+  let inFlight = 0;
   let stopped = false;
   let next = 0;
   let handle: number;
@@ -104,7 +107,7 @@ export function sendVideo(video: HTMLVideoElement, ws: WebSocket, controls: () =
   }
   function frame(now: number) {
     schedule();
-    if (busy || now + 1 < next || !canSend(ws) || video.readyState < 2) return;
+    if (inFlight >= 2 || now + 1 < next || !canSend(ws) || video.readyState < 2) return;
     const { videoWidth: width, videoHeight: height } = video;
     if (!width || !height) return;
     const { fps, quality } = controls();
@@ -115,7 +118,7 @@ export function sendVideo(video: HTMLVideoElement, ws: WebSocket, controls: () =
       canvas.height = height;
     }
     ctx.drawImage(video, 0, 0);
-    busy = true;
+    inFlight++;
     canvas.toBlob(async blob => {
       try {
         if (!blob || stopped) return;
@@ -124,15 +127,165 @@ export function sendVideo(video: HTMLVideoElement, ws: WebSocket, controls: () =
           ws.send(encodeBinaryFrame(BinaryFrameType.VideoJpeg, Date.now(), width, height, bytes));
         }
       } finally {
-        busy = false;
+        inFlight--;
       }
-    }, "image/jpeg", quality);
+    }, "image/jpeg", Math.min(0.82, quality));
   }
   schedule();
   return () => {
     stopped = true;
     if (byFrame) video.cancelVideoFrameCallback(handle);
     else cancelAnimationFrame(handle);
+  };
+}
+
+export function sendVideo(video: HTMLVideoElement, ws: WebSocket, controls: () => CameraControls) {
+  const hasWebCodecs =
+    typeof VideoEncoder === "function" && typeof VideoFrame === "function";
+  if (!hasWebCodecs) {
+    return sendVideoJpeg(video, ws, controls);
+  }
+
+  let stopped = false;
+  let fallbackCleanup: (() => void) | null = null;
+  let encoder: VideoEncoder | null = null;
+  let configuredKey = "";
+  let frameIndex = 0;
+  let next = 0;
+  let handle = 0;
+  let currentWidth = 0;
+  let currentHeight = 0;
+  const byFrame = typeof video.requestVideoFrameCallback === "function";
+
+  function fallback() {
+    if (stopped || fallbackCleanup) return;
+    if (encoder) {
+      try {
+        encoder.close();
+      } catch {
+        // ignore
+      }
+      encoder = null;
+    }
+    fallbackCleanup = sendVideoJpeg(video, ws, controls);
+  }
+
+  function configureEncoder(width: number, height: number, fps: number, quality: number) {
+    // Hardware H.264 encoders require even dimensions
+    const encW = width & ~1;
+    const encH = height & ~1;
+    if (encW < 2 || encH < 2) return false;
+
+    const pixelsPerSec = encW * encH * Math.max(15, fps);
+    const bitrate = Math.max(
+      1_500_000,
+      Math.min(18_000_000, Math.round((pixelsPerSec / 14) * (0.5 + quality * 0.7))),
+    );
+    const key = `${encW}x${encH}@${fps}:${Math.round(bitrate / 250_000)}`;
+    if (encoder && encoder.state === "configured" && configuredKey === key) return true;
+
+    currentWidth = encW;
+    currentHeight = encH;
+    configuredKey = key;
+    frameIndex = 0;
+
+    if (encoder) {
+      try {
+        encoder.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      encoder = new VideoEncoder({
+        output: (chunk) => {
+          if (stopped || !canSend(ws)) return;
+          const bytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(bytes);
+          ws.send(
+            encodeBinaryFrame(
+              BinaryFrameType.VideoH264,
+              Date.now(),
+              currentWidth,
+              currentHeight,
+              bytes,
+            ),
+          );
+        },
+        error: () => {
+          fallback();
+        },
+      });
+
+      const levelCodec = encW * encH > 1280 * 720 ? "avc1.42002a" : "avc1.42001f";
+      encoder.configure({
+        codec: levelCodec,
+        width: encW,
+        height: encH,
+        bitrate,
+        framerate: fps,
+        latencyMode: "realtime",
+        hardwareAcceleration: "prefer-hardware",
+        avc: { format: "annexb" },
+      } as VideoEncoderConfig);
+      return true;
+    } catch {
+      fallback();
+      return false;
+    }
+  }
+
+  function schedule() {
+    if (stopped || fallbackCleanup) return;
+    handle = byFrame ? video.requestVideoFrameCallback(frame) : requestAnimationFrame(frame);
+  }
+
+  function frame(now: number) {
+    schedule();
+    if (stopped || fallbackCleanup || now + 1 < next || !canSend(ws) || video.readyState < 2) {
+      return;
+    }
+    const { videoWidth: width, videoHeight: height } = video;
+    if (!width || !height) return;
+
+    const { fps, quality } = controls();
+    const interval = 1000 / fps;
+    next = (now - next >= interval ? now : next) + interval;
+
+    if (!configureEncoder(width, height, fps, quality) || !encoder) return;
+    if (encoder.encodeQueueSize > 3) return;
+
+    let vf: VideoFrame | null = null;
+    try {
+      vf = new VideoFrame(video, { timestamp: Math.round(now * 1000) });
+      const keyFrame = frameIndex % Math.max(15, fps) === 0;
+      frameIndex++;
+      encoder.encode(vf, { keyFrame });
+    } catch {
+      fallback();
+    } finally {
+      vf?.close();
+    }
+  }
+
+  schedule();
+  return () => {
+    stopped = true;
+    if (byFrame) video.cancelVideoFrameCallback(handle);
+    else cancelAnimationFrame(handle);
+    if (fallbackCleanup) {
+      fallbackCleanup();
+      fallbackCleanup = null;
+    }
+    if (encoder) {
+      try {
+        encoder.close();
+      } catch {
+        // ignore
+      }
+      encoder = null;
+    }
   };
 }
 

@@ -34,12 +34,101 @@ export function useStudio() {
     let generation = 0;
     let decoding = false;
     let queued: Uint8Array | undefined;
+    let h264Decoder: VideoDecoder | null = null;
+    let h264NeedsKey = true;
+
+    const closeH264 = () => {
+      if (h264Decoder) {
+        try {
+          h264Decoder.close();
+        } catch {
+          // ignore
+        }
+        h264Decoder = null;
+      }
+      h264NeedsKey = true;
+    };
+
     const reset = () => {
       generation++;
       queued = undefined;
+      closeH264();
       clearTimeout(watchdog);
       setFrame(undefined);
     };
+
+    const isAnnexBKeyFrame = (data: Uint8Array): boolean => {
+      for (let i = 0; i < data.byteLength - 4; i++) {
+        if (data[i] === 0 && data[i + 1] === 0) {
+          let nal = -1;
+          if (data[i + 2] === 1) nal = i + 3;
+          else if (data[i + 2] === 0 && data[i + 3] === 1) nal = i + 4;
+          if (nal >= 0 && nal < data.byteLength) {
+            const t = data[nal]! & 0x1f;
+            if (t === 5 || t === 7) return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    function renderH264(payload: Uint8Array, timestampMs: number) {
+      if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return;
+      const isKey = isAnnexBKeyFrame(payload);
+      if (h264NeedsKey && !isKey) return;
+
+      const current = generation;
+      if (!h264Decoder || h264Decoder.state === "closed") {
+        try {
+          h264Decoder = new VideoDecoder({
+            output: (vf) => {
+              try {
+                const target = canvas.current;
+                if (current === generation && target) {
+                  const width = vf.displayWidth || vf.codedWidth;
+                  const height = vf.displayHeight || vf.codedHeight;
+                  if (target.width !== width) target.width = width;
+                  if (target.height !== height) target.height = height;
+                  target.getContext("2d", { alpha: false, desynchronized: true })?.drawImage(vf, 0, 0);
+                  setFrame((prev) =>
+                    prev?.width === width && prev.height === height ? prev : { width, height },
+                  );
+                  clearTimeout(watchdog);
+                  watchdog = window.setTimeout(() => setFrame(undefined), 3500);
+                }
+              } finally {
+                vf.close();
+              }
+            },
+            error: () => {
+              closeH264();
+            },
+          });
+          h264Decoder.configure({
+            codec: "avc1.42002a",
+            optimizeForLatency: true,
+          });
+          h264NeedsKey = true;
+        } catch {
+          closeH264();
+          return;
+        }
+      }
+
+      if (h264Decoder.decodeQueueSize > 4 && !isKey) return;
+      try {
+        h264Decoder.decode(
+          new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: Math.round(timestampMs * 1000),
+            data: payload,
+          }),
+        );
+        if (isKey) h264NeedsKey = false;
+      } catch {
+        closeH264();
+      }
+    }
 
     // Keep only the newest waiting frame when the decoder falls behind.
     async function render(payload: Uint8Array) {
@@ -87,7 +176,12 @@ export function useStudio() {
         if (closed) return;
         if (data instanceof ArrayBuffer) {
           const frame = decodeBinaryFrame(new Uint8Array(data));
-          if (activeId && frame?.type === BinaryFrameType.VideoJpeg) void render(frame.payload);
+          if (!activeId || !frame) return;
+          if (frame.type === BinaryFrameType.VideoH264) {
+            renderH264(frame.payload, frame.timestampMs);
+          } else if (frame.type === BinaryFrameType.VideoJpeg) {
+            void render(frame.payload);
+          }
           return;
         }
         const message: WsMessage = JSON.parse(data);

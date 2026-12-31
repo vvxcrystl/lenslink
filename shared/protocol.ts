@@ -55,7 +55,7 @@ export interface CameraControls {
 export const DEFAULT_CAMERA_CONTROLS: CameraControls = {
   resolution: "1080p",
   fps: 60,
-  quality: 0.85,
+  quality: 0.72,
   facing: "environment",
   zoom: 1.0,
   exposureCompensation: 0,
@@ -70,7 +70,7 @@ export const DEFAULT_CAMERA_CONTROLS: CameraControls = {
   brightness: 0,
   contrast: 1.0,
   saturation: 1.0,
-  sharpness: 0.2,
+  sharpness: 0,
   lowLightBoost: false,
   blackoutScreen: false,
   gridOverlay: false,

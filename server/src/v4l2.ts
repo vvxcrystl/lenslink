@@ -8,6 +8,7 @@ import {
 } from "@lenslink/shared";
 
 export type PixelFormat = "yuyv422" | "yuv420p";
+export type InputCodec = "mjpeg" | "h264";
 
 export const V4L2_SETUP_COMMAND =
   'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LensLink Camera" exclusive_caps=1';
@@ -50,6 +51,7 @@ export interface StartVirtualCamOptions {
   devicePath?: string;
   pixelFormat?: PixelFormat;
   controls?: CameraControls;
+  inputCodec?: InputCodec;
 }
 
 interface Pipeline {
@@ -60,6 +62,7 @@ interface Pipeline {
   height: number;
   fps: number;
   pixelFormat: PixelFormat;
+  inputCodec: InputCodec;
   filterGraph: string;
   stopping: boolean;
   backpressured: boolean;
@@ -142,9 +145,11 @@ export function buildVideoFilterGraph(
   const brightness = clamp(rawBrightness + lift, -1, 1);
   const contrast = clamp(rawContrast, 0.5, 2);
   const saturation = clamp(rawSaturation, 0, 2);
-  filters.push(
-    `eq=brightness=${formatNumber(brightness)}:contrast=${formatNumber(contrast)}:saturation=${formatNumber(saturation)}`,
-  );
+  if (brightness !== 0 || contrast !== 1 || saturation !== 1) {
+    filters.push(
+      `eq=brightness=${formatNumber(brightness)}:contrast=${formatNumber(contrast)}:saturation=${formatNumber(saturation)}`,
+    );
+  }
 
   const rawSharpness = Number.isFinite(controls.sharpness) ? controls.sharpness : 0;
   const sharpness = clamp(rawSharpness, 0, 2);
@@ -155,7 +160,7 @@ export function buildVideoFilterGraph(
   const targetWidth = Math.max(1, Math.round(Number.isFinite(width) ? width : 1920));
   const targetHeight = Math.max(1, Math.round(Number.isFinite(height) ? height : 1080));
   filters.push(
-    `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease`,
+    `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:flags=fast_bilinear`,
     `pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2`,
   );
 
@@ -242,19 +247,33 @@ function buildFfmpegArgs(
   filterGraph: string,
   pixelFormat: PixelFormat,
   devicePath: string,
+  inputCodec: InputCodec = "mjpeg",
 ): string[] {
+  const inputArgs =
+    inputCodec === "h264"
+      ? ["-fflags", "nobuffer", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0"]
+      : [
+          "-fflags",
+          "nobuffer",
+          "-flags",
+          "low_delay",
+          "-f",
+          "image2pipe",
+          "-vcodec",
+          "mjpeg",
+          "-r",
+          String(controls.fps),
+          "-i",
+          "pipe:0",
+        ];
+
   return [
     "-hide_banner",
     "-loglevel",
     "error",
-    "-f",
-    "image2pipe",
-    "-vcodec",
-    "mjpeg",
-    "-r",
-    String(controls.fps),
-    "-i",
-    "pipe:0",
+    "-threads",
+    "0",
+    ...inputArgs,
     "-vf",
     filterGraph,
     "-pix_fmt",
@@ -276,6 +295,7 @@ export class V4l2VirtualCam {
   private pipeline: Pipeline | null = null;
   private currentControls: CameraControls = { ...DEFAULT_CAMERA_CONTROLS };
   private pixelFormat: PixelFormat = "yuyv422";
+  private inputCodec: InputCodec = "mjpeg";
   private loopbackLoaded = false;
   private devices: V4l2DeviceInfo[] = [];
   private lastError: string | null = null;
@@ -367,7 +387,8 @@ export class V4l2VirtualCam {
         ...DEFAULT_CAMERA_CONTROLS,
         ...(opts.controls ?? {}),
       };
-      const pixelFormat: PixelFormat = opts.pixelFormat ?? "yuyv422";
+      const pixelFormat: PixelFormat = opts.pixelFormat ?? this.pixelFormat ?? "yuyv422";
+      const inputCodec: InputCodec = opts.inputCodec ?? this.inputCodec ?? "mjpeg";
       const dims = RESOLUTION_MAP[controls.resolution] ?? RESOLUTION_MAP["1080p"];
 
       const status = await this.detect();
@@ -402,7 +423,7 @@ export class V4l2VirtualCam {
       }
 
       const filterGraph = buildVideoFilterGraph(controls, dims.width, dims.height);
-      const args = buildFfmpegArgs(controls, filterGraph, pixelFormat, devicePath);
+      const args = buildFfmpegArgs(controls, filterGraph, pixelFormat, devicePath, inputCodec);
 
       let proc: VideoProcess;
       try {
@@ -419,6 +440,7 @@ export class V4l2VirtualCam {
         height: dims.height,
         fps: controls.fps,
         pixelFormat,
+        inputCodec,
         filterGraph,
         stopping: false,
         backpressured: false,
@@ -429,6 +451,7 @@ export class V4l2VirtualCam {
       this.pipeline = handle;
       this.currentControls = controls;
       this.pixelFormat = pixelFormat;
+      this.inputCodec = inputCodec;
       this.lastError = null;
 
       const stderrPromise = proc.stderr
@@ -532,6 +555,22 @@ export class V4l2VirtualCam {
       handle.writeError = errorMessage(error);
       return false;
     }
+  }
+
+  setInputCodec(codec: InputCodec): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.inputCodec === codec && (!this.pipeline || this.pipeline.inputCodec === codec)) {
+        return;
+      }
+      this.inputCodec = codec;
+      if (!this.pipeline || this.pipeline.stopping) return;
+      await this.startLocked({
+        devicePath: this.pipeline.devicePath,
+        pixelFormat: this.pipeline.pixelFormat,
+        controls: this.pipeline.controls,
+        inputCodec: codec,
+      });
+    });
   }
 
   updateControls(controls: CameraControls): Promise<void> {

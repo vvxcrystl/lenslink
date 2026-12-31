@@ -133,17 +133,21 @@ async function waitUntil(predicate: () => boolean, attempts = 20): Promise<void>
 }
 
 describe("buildVideoFilterGraph", () => {
-  test("default controls emit eq, unsharp, scale, and pad", () => {
+  test("default controls emit minimal scale and pad without no-op eq or unsharp", () => {
     expect(buildVideoFilterGraph(controls(), 1920, 1080)).toBe(
-      "eq=brightness=0:contrast=1:saturation=1,unsharp=5:5:0.2:5:5:0,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+      "scale=1920:1080:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
     );
   });
 
   test("applies mirrorX and flipY before color filters", () => {
-    const graph = buildVideoFilterGraph(controls({ mirrorX: true, flipY: true }), 1280, 720);
+    const graph = buildVideoFilterGraph(
+      controls({ mirrorX: true, flipY: true, brightness: 0.1 }),
+      1280,
+      720,
+    );
     expect(graph.startsWith("hflip,vflip,eq=")).toBe(true);
     expect(graph).toContain(
-      "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+      "scale=1280:720:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
     );
   });
 
@@ -153,7 +157,7 @@ describe("buildVideoFilterGraph", () => {
     expect(rotate90).not.toContain("transpose=2");
 
     const rotate180 = buildVideoFilterGraph(controls({ rotation: 180 }), 1920, 1080);
-    expect(rotate180.startsWith("hflip,vflip,eq=")).toBe(true);
+    expect(rotate180.startsWith("hflip,vflip,scale=")).toBe(true);
     expect(rotate180).not.toContain("transpose=");
 
     const rotate180WithMirror = buildVideoFilterGraph(
@@ -161,7 +165,7 @@ describe("buildVideoFilterGraph", () => {
       1920,
       1080,
     );
-    expect(rotate180WithMirror.startsWith("hflip,hflip,vflip,eq=")).toBe(true);
+    expect(rotate180WithMirror.startsWith("hflip,hflip,vflip,scale=")).toBe(true);
 
     const rotate270 = buildVideoFilterGraph(controls({ rotation: 270 }), 1920, 1080);
     expect(rotate270).toContain("transpose=2");
@@ -169,7 +173,7 @@ describe("buildVideoFilterGraph", () => {
 
     const noRotation = buildVideoFilterGraph(controls({ rotation: 0 }), 1920, 1080);
     expect(noRotation).not.toContain("transpose=");
-    expect(noRotation.startsWith("eq=")).toBe(true);
+    expect(noRotation.startsWith("scale=")).toBe(true);
   });
 
   test("applies brightness, contrast, saturation, and lowLightBoost lift", () => {
@@ -203,7 +207,7 @@ describe("buildVideoFilterGraph", () => {
 
   test("adds unsharp only when sharpness is above zero", () => {
     const sharp = buildVideoFilterGraph(controls({ sharpness: 1.5 }), 1920, 1080);
-    expect(sharp).toContain(",unsharp=5:5:1.5:5:5:0,");
+    expect(sharp).toContain("unsharp=5:5:1.5:5:5:0,");
 
     const off = buildVideoFilterGraph(controls({ sharpness: 0 }), 1920, 1080);
     expect(off).not.toContain("unsharp=");
@@ -226,7 +230,7 @@ describe("buildVideoFilterGraph", () => {
       2160,
     );
     expect(graph.endsWith(
-      "scale=3840:2160:force_original_aspect_ratio=decrease,pad=3840:2160:(ow-iw)/2:(oh-ih)/2",
+      "scale=3840:2160:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=3840:2160:(ow-iw)/2:(oh-ih)/2",
     )).toBe(true);
   });
 });
@@ -421,6 +425,12 @@ describe("V4l2VirtualCam start, writeFrame, and stop", () => {
       "-hide_banner",
       "-loglevel",
       "error",
+      "-threads",
+      "0",
+      "-fflags",
+      "nobuffer",
+      "-flags",
+      "low_delay",
       "-f",
       "image2pipe",
       "-vcodec",
@@ -844,12 +854,15 @@ describe("V4l2VirtualCam updateControls", () => {
   test("does not restart when resolution maps to the same dimensions and fps is unchanged", async () => {
     const { cam, spawned } = createTestCam();
     await cam.start();
-    await cam.updateControls(controls({ sharpness: 0 }));
+    await cam.updateControls(controls({ sharpness: 0.5 }));
     expect(spawned).toHaveLength(2);
-    await cam.updateControls(controls({ sharpness: 0, brightness: 0.1 }));
+    await cam.updateControls(controls({ sharpness: 0.5, brightness: 0.1 }));
     expect(spawned).toHaveLength(3);
-    await cam.updateControls(controls({ sharpness: 0, brightness: 0.1, zoom: 3 }));
+    await cam.updateControls(controls({ sharpness: 0.5, brightness: 0.1, zoom: 3 }));
     expect(spawned).toHaveLength(3);
+    await cam.setInputCodec("h264");
+    expect(spawned).toHaveLength(4);
+    expect(spawned[3]!.args).toContain("h264");
     await cam.stop();
   });
 
