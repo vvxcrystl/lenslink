@@ -10,7 +10,7 @@ export type Action = (path: string, body?: object, success?: string) => Promise<
 export function useStudio() {
   const [state, setState] = useState<StudioStateSnapshot>();
   const [online, setOnline] = useState(false);
-  const [signal, setSignal] = useState(false);
+  const [frame, setFrame] = useState<{ width: number; height: number }>();
   const [notice, setNotice] = useState<{ message: string; error: boolean }>();
   const canvas = useRef<HTMLCanvasElement>(null);
   const socket = useRef<WebSocket | null>(null);
@@ -38,7 +38,7 @@ export function useStudio() {
       generation++;
       queued = undefined;
       clearTimeout(watchdog);
-      setSignal(false);
+      setFrame(undefined);
     };
 
     // Keep only the newest waiting frame when the decoder falls behind.
@@ -55,12 +55,13 @@ export function useStudio() {
         try {
           const target = canvas.current;
           if (current === generation && target) {
-            if (target.width !== bitmap.width) target.width = bitmap.width;
-            if (target.height !== bitmap.height) target.height = bitmap.height;
+            const { width, height } = bitmap;
+            if (target.width !== width) target.width = width;
+            if (target.height !== height) target.height = height;
             target.getContext("2d")?.drawImage(bitmap, 0, 0);
-            setSignal(true);
+            setFrame(prev => prev?.width === width && prev.height === height ? prev : { width, height });
             clearTimeout(watchdog);
-            watchdog = window.setTimeout(() => setSignal(false), 3500);
+            watchdog = window.setTimeout(() => setFrame(undefined), 3500);
           }
         } finally {
           bitmap.close();
@@ -140,6 +141,7 @@ export function useStudio() {
       if (!response.ok || data?.error || data?.ok === false) {
         throw new Error(data?.error || data?.message || `Request failed (${response.status})`);
       }
+      if (path === "mic/start" && data?.lastError && !data.active) throw new Error(data.lastError);
       if (success) notify(success);
       return true;
     } catch (err) {
@@ -165,7 +167,7 @@ export function useStudio() {
     }
   };
   return {
-    state, online, signal, canvas, action, patch, notify, notice,
+    state, online, frame, signal: !!frame, canvas, action, patch, notify, notice,
     dismiss: () => setNotice(undefined),
     controls: state?.controls ?? DEFAULT_CAMERA_CONTROLS,
     active: state?.sources.find(source => source.id === state.activeSourceId),

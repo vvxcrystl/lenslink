@@ -34,8 +34,7 @@ export function Slider({ label, min, max, step, value, change, display, disabled
   return <label className="slider" aria-disabled={disabled}>
     <span>{label}</span><output>{display}</output>
     <input type="range" aria-label={label} min={min} max={max} step={step} value={value}
-      aria-valuetext={display} disabled={disabled} onChange={e => change(e.target.valueAsNumber)}
-      style={{ backgroundSize: `${100 * (value - min) / (max - min || 1)}% 100%` }} />
+      aria-valuetext={display} disabled={disabled} onChange={e => change(e.target.valueAsNumber)} />
   </label>;
 }
 
@@ -58,6 +57,6 @@ export function Refresh({ label, run }: { label: string; run: () => Promise<bool
   const [busy, setBusy] = useState(false);
   return <button type="button" className="icon" title={label} aria-label={label} disabled={busy}
     onClick={async () => { setBusy(true); await run(); setBusy(false); }}>
-    <RefreshCw className={busy ? "motion-safe:animate-spin" : ""} />
+    <RefreshCw className={busy ? "spinning" : ""} />
   </button>;
 }

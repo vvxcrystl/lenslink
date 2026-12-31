@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Aperture, Camera, Check, CircleAlert, Grid3X3, Maximize, Mic, MicOff,
-  Minimize, Monitor, Smartphone, Video, X,
+  Camera, Check, ChevronRight, CircleAlert, Flashlight, FlipHorizontal2, Mic, MicOff, RotateCw,
+  Settings, SwitchCamera, Video, X,
 } from "lucide-react";
-import type { RecordingStatus } from "@lenslink/shared";
-import { Select } from "./controls";
-import { Deck, type Tab } from "./Deck";
-import { Sources } from "./Sources";
-import { StandbyArt } from "./StandbyArt";
+import type { RecordingStatus, RotationDegrees } from "@lenslink/shared";
+import { CopyButton, Refresh } from "./controls";
+import { SettingsDrawer, useOutputSettings, type OutputSettings } from "./Settings";
+import { EmptyStage, SourcePicker, usePairing } from "./Sources";
 import { useStudio, type Studio } from "./studio";
 
 function Clock({ recording }: { recording: RecordingStatus }) {
@@ -17,156 +16,131 @@ function Clock({ recording }: { recording: RecordingStatus }) {
     return () => clearInterval(id);
   }, []);
   const seconds = recording.startedAt ? Math.max(0, Math.floor((now - recording.startedAt) / 1000)) : recording.durationSec;
-  return <code>{[Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, Math.floor(seconds % 60)]
-    .map(n => String(n).padStart(2, "0")).join(":")}</code>;
+  const parts = [Math.floor(seconds / 60) % 60, Math.floor(seconds % 60)];
+  if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+  return <span>{parts.map(n => String(n).padStart(2, "0")).join(":")}</span>;
 }
 
-function Header({ studio, test, toggleTest }: { studio: Studio; test: boolean; toggleTest: () => void }) {
-  const { state, action, online, signal } = studio;
+function Outputs({ studio, output }: { studio: Studio; output: OutputSettings }) {
+  const { state, action, online, frame, active } = studio;
+  const cam = state?.virtualCam;
+  const mic = state?.virtualMic;
+  const { devicePath, pixelFormat } = output;
+  const setup = !cam?.active && (!cam?.loopbackLoaded || !devicePath);
+  const fps = state?.telemetry.sourceId === active?.id ? state?.telemetry.fps : active?.fps;
+  const shortEdge = frame && Math.min(frame.width, frame.height);
+  return <div className="outputs">
+    {frame && <span className="readout">{shortEdge === 2160 ? "4K" : `${shortEdge}p`}{fps ? ` ${Math.round(fps)}fps` : ""}</span>}
+    <button className="pill" aria-label="Virtual cam" title="Virtual cam" aria-pressed={online && !!cam?.active} disabled={!online}
+      popoverTarget={setup ? "setup" : undefined}
+      onClick={setup ? undefined : () => cam?.active ? action("v4l2/stop") : action("v4l2/start", { devicePath, pixelFormat })}>
+      <Video /><span>Virtual cam</span><i />
+    </button>
+    <button className="pill" aria-label="Virtual mic" title="Virtual mic" aria-pressed={online && !!mic?.active} disabled={!online}
+      onClick={() => action(mic?.active ? "mic/stop" : "mic/start")}>
+      <Mic /><span>Virtual mic</span><i />
+    </button>
+    {setup && cam && <div className="popover" id="setup" role="dialog" aria-label="Virtual camera setup" popover="auto">
+      <div className="row"><h2>Virtual camera</h2>
+        <button className="icon" aria-label="Close" popoverTarget="setup" popoverTargetAction="hide"><X /></button>
+      </div>
+      {!cam.loopbackLoaded ? <>
+        <p>Load v4l2loopback in a terminal, then refresh the device list.</p>
+        <div className="command"><code>lenslink-setup-v4l2</code><CopyButton value="lenslink-setup-v4l2" label="Copy setup command" /></div>
+        <details><summary>Use modprobe instead<ChevronRight /></summary>
+          <div className="command"><code>{cam.setupCommand}</code><CopyButton value={cam.setupCommand} label="Copy modprobe command" /></div>
+        </details>
+      </> : <p>{cam.lastError || "No loopback device is available. Close other camera apps, then refresh the device list."}</p>}
+      <div className="row">Refresh devices<Refresh label="Refresh V4L2 devices" run={() => action("v4l2/refresh", {}, "Video devices refreshed")} /></div>
+    </div>}
+  </div>;
+}
+
+function Dock({ studio, output }: { studio: Studio; output: OutputSettings }) {
+  const { state, controls: c, action, patch, signal, online, active } = studio;
   const recording = state?.recording;
-  const [format, setFormat] = useState("mp4");
-  return <header>
-    <div className="brand"><Aperture />LensLink <span>Studio</span></div>
-    <div className={`hub ${online ? "good" : "warn"}`}><i className="led" />{online ? "Connected" : state ? "Reconnecting" : "Connecting"}</div>
-    <div className="source-picker">
-      <Video />
-      <Select label="Active source" value={state?.activeSourceId ?? ""} disabled={!online || !state?.sources.length}
-        onChange={e => studio.selectSource(e.target.value)}>
-        <option value="" disabled>Select source</option>
-        {state?.sources.map(source => <option key={source.id} value={source.id} disabled={!source.connected}>{source.name}</option>)}
-      </Select>
-    </div>
-    <div className="actions">
-      <button className="button" disabled={!online} aria-pressed={test} onClick={toggleTest}>
-        <i className="bars" />{test ? "Stop pattern" : "Test pattern"}
-      </button>
-      <button className="button" disabled={!signal} onClick={() => action("snapshot", {}, "Snapshot saved to Output")}>
-        <Camera />Snapshot
-      </button>
-      <div className="record" data-active={!!recording?.active}>
-        <button className="button" disabled={!online || (!recording?.active && !signal)}
-          onClick={() => recording?.active ? action("recording/stop", {}, "Recording saved") : action("recording/start", { format })}>
-          <span />{recording?.active ? <><span>Stop</span><Clock recording={recording} /></> : "Record"}
-        </button>
-        <Select label="Recording format" value={recording?.active ? recording.format : format} disabled={recording?.active}
-          onChange={e => setFormat(e.target.value)}>
-          <option value="mp4">MP4</option><option value="webm">WebM</option>
-        </Select>
-      </div>
-    </div>
-  </header>;
+  const muted = !c.audioEnabled || c.audioMuted;
+  const phone = active?.kind === "mobile-web" || active?.kind === "android-native";
+  return <div className="dock" role="group" aria-label="Preview controls">
+    <button aria-label="Flip camera" disabled={!online || !phone}
+      onClick={() => patch({ facing: c.facing === "user" ? "environment" : "user", deviceId: "" })}><SwitchCamera /></button>
+    <button aria-label="Mirror" disabled={!online} aria-pressed={c.mirrorX}
+      onClick={() => patch({ mirrorX: !c.mirrorX })}><FlipHorizontal2 /></button>
+    <button aria-label="Rotate" disabled={!online}
+      onClick={() => patch({ rotation: (c.rotation + 90) % 360 as RotationDegrees })}><RotateCw /></button>
+    <button aria-label="Torch" disabled={!online || !active?.capabilities?.torchSupported} aria-pressed={!!active?.capabilities?.torchSupported && c.torch}
+      onClick={() => patch({ torch: !c.torch })}><Flashlight /></button>
+    <i />
+    <button aria-label={muted ? "Unmute mic" : "Mute mic"} disabled={!online} aria-pressed={muted}
+      onClick={() => patch({ audioEnabled: true, audioMuted: !muted })}>{muted ? <MicOff /> : <Mic />}</button>
+    <button aria-label="Snapshot" disabled={!signal}
+      onClick={() => action("snapshot", {}, "Snapshot saved")}><Camera /></button>
+    <button className="record" aria-label={recording?.active ? "Stop recording" : "Record"} aria-pressed={!!recording?.active}
+      disabled={!online || (!recording?.active && !signal)}
+      onClick={() => recording?.active ? action("recording/stop", {}, "Recording saved") : action("recording/start", { format: output.recordFormat })}>
+      <i />{recording?.active && <Clock recording={recording} />}
+    </button>
+    <i />
+    <button aria-label="Settings" popoverTarget="settings"><Settings /></button>
+  </div>;
 }
 
-function Meters({ state, signal, controls, patch }: Studio) {
-  const data = signal ? state?.telemetry : undefined;
-  const muted = !controls.audioEnabled || controls.audioMuted;
-  const level = muted ? 0 : data?.audioLevel ?? 0;
-  const db = Math.max(-60, 20 * Math.log10(level));
-  const metrics = [
-    ["Resolution", data?.width ? `${data.width}×${data.height}` : null],
-    ["Frame rate", data?.fps.toFixed(1), "fps"],
-    ["Bitrate", data?.bitrateKbps.toFixed(0), "kbps"],
-    ["Latency", data?.latencyMs.toFixed(0), "ms"],
-    ["Dropped", data?.framesDropped],
-  ];
-  return <div className="meters">
-    <dl>{metrics.map(([label, value, unit]) => <div key={label}>
-      <dt>{label}</dt>
-      <dd>{value ?? "–"}{unit && <small> {unit}</small>}</dd>
-    </div>)}</dl>
-    <div className="audio">
-      <button className="icon" title={muted ? "Enable microphone" : "Mute microphone"}
-        aria-label={muted ? "Enable microphone" : "Mute microphone"}
-        onClick={() => patch({ audioEnabled: true, audioMuted: !muted })}>{muted ? <MicOff /> : <Mic />}</button>
-      <div className="grow">
-        <div role="meter" aria-label="Audio level" aria-valuemin={-60} aria-valuemax={0} aria-valuenow={db} className="vu">
-          {Array.from({ length: 60 }, (_, i) => <span key={i} className={db > i - 60 ? i >= 55 ? "error" : i >= 46 ? "warn" : "good" : ""} />)}
-        </div>
-        <div className="scale">{[-60, -50, -40, -30, -20, -10, 0].map(n => <span key={n}>{n}</span>)}</div>
-      </div>
-      <code>{muted ? "Muted" : `${level ? db.toFixed(1) : "−∞"} dB`}</code>
+function Preview({ studio }: { studio: Studio }) {
+  const { controls: c, frame, canvas } = studio;
+  const rotated = c.rotation % 180 !== 0;
+  const ratio = frame ? frame.width / frame.height : 1;
+  const fullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      studio.notify("Fullscreen is unavailable in this window.", true);
+    }
+  };
+  return <div className="preview" hidden={!frame} onDoubleClick={fullscreen}>
+    <div className="image" style={{
+      width: rotated ? `min(100cqh, ${100 * ratio}cqw)` : `min(100cqw, ${100 * ratio}cqh)`,
+      aspectRatio: ratio,
+      transform: `rotate(${c.rotation}deg) scale(${c.mirrorX ? -1 : 1}, ${c.flipY ? -1 : 1})`,
+    }}>
+      <canvas ref={canvas} aria-label="Live camera preview" style={{
+        filter: `brightness(${1 + c.brightness + (c.lowLightBoost ? 0.12 : 0)}) contrast(${c.contrast}) saturate(${c.saturation})`,
+      }} />
+      {c.gridOverlay && <div className="thirds" />}
     </div>
+  </div>;
+}
+
+function Notice({ studio }: { studio: Studio }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { ref.current?.showPopover(); }, [studio.notice]);
+  return <div ref={ref} popover="manual" role="status" className="notice">
+    {studio.notice?.error ? <CircleAlert className="error" /> : <Check className="good" />}
+    {studio.notice?.message}<button className="icon" aria-label="Dismiss" onClick={studio.dismiss}><X /></button>
   </div>;
 }
 
 export function App() {
   const studio = useStudio();
-  const { state, action, signal, online, active, controls: c, patch } = studio;
-  const pairing = useRef<HTMLDialogElement>(null);
-  const monitor = useRef<HTMLDivElement>(null);
-  const [tab, setTab] = useState<Tab>("Camera");
-  const [full, setFull] = useState(false);
-  const simulator = state?.sources.find(s => s.kind === "simulator" && s.connected);
-  const toggleTest = () => action(simulator ? "simulator/stop" : "simulator/start");
-  const fullscreen = async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await monitor.current?.requestFullscreen();
-    } catch {
-      studio.notify("Fullscreen is unavailable in this window.", true);
-    }
-  };
-  useEffect(() => {
-    const change = () => setFull(!!document.fullscreenElement);
-    document.addEventListener("fullscreenchange", change);
-    return () => document.removeEventListener("fullscreenchange", change);
-  }, []);
-  const outputs = () => {
-    setTab("Output");
-    document.getElementById("deck")?.scrollIntoView({ block: "nearest" });
-  };
-
+  const pairing = usePairing();
+  const output = useOutputSettings(studio);
   return <div className="studio">
-    <Header studio={studio} test={!!simulator} toggleTest={toggleTest} />
-    <Sources studio={studio} pairing={pairing} />
+    <header>
+      <div className="brand">
+        <svg viewBox="0 0 30 24" fill="none" stroke="currentColor" strokeWidth="2.6" aria-hidden="true">
+          <circle cx="10.5" cy="12" r="8.6" /><circle cx="19.5" cy="12" r="8.6" />
+        </svg>
+        LensLink
+      </div>
+      <SourcePicker studio={studio} {...pairing} />
+      <Outputs studio={studio} output={output} />
+    </header>
     <main>
-      <div className="monitor" ref={monitor}>
-        <div className="monitor-head">
-          <h2><Monitor />Preview</h2>
-          <span className={`status ${signal ? "good" : active ? "warn" : ""}`}>
-            <i className="led" />{signal ? "Live" : active ? "No signal" : "Standby"}
-          </span>
-          <button className="icon ml-auto" aria-label="Toggle grid" title="Rule of thirds" aria-pressed={c.gridOverlay}
-            onClick={() => patch({ gridOverlay: !c.gridOverlay })}><Grid3X3 /></button>
-          <button className="icon" aria-label="Toggle fullscreen" title="Fullscreen" onClick={fullscreen}>{full ? <Minimize /> : <Maximize />}</button>
-        </div>
-        <div className="stage">
-          <div className="screen">
-            <canvas ref={studio.canvas} aria-label="Live camera preview" style={{
-              visibility: signal ? "visible" : "hidden",
-              width: c.rotation % 180 ? "56.25%" : "100%",
-              height: c.rotation % 180 ? "177.7778%" : "100%",
-              transform: `translate(-50%, -50%) rotate(${c.rotation}deg) scale(${c.mirrorX ? -1 : 1}, ${c.flipY ? -1 : 1})`,
-              filter: `brightness(${1 + c.brightness + (c.lowLightBoost ? 0.12 : 0)}) contrast(${c.contrast}) saturate(${c.saturation})`,
-            }} />
-            {c.gridOverlay && <div className="thirds" />}
-            {!signal && <div className="standby">
-              <div className="brackets" />
-              <StandbyArt />
-              <h1>{active ? "Waiting for video" : "No camera connected"}</h1>
-              <p>{active ? active.name : "Pair a phone or start a test pattern to preview video."}</p>
-              <div className="flex gap-2">
-                <button className="button primary" onClick={() => pairing.current?.showModal()}><Smartphone />Connect phone</button>
-                <button className="button" disabled={!online}
-                  onClick={() => simulator ? studio.selectSource(simulator.id) : toggleTest()}>
-                  <i className="bars" />{simulator ? "Select test pattern" : "Start test pattern"}
-                </button>
-              </div>
-            </div>}
-            {state?.recording.active && <span className="rec-overlay"><i className="led" />REC <Clock recording={state.recording} /></span>}
-          </div>
-        </div>
-      </div>
-      <Meters {...studio} />
-      <div className="outputs">
-        <button onClick={outputs}><Video />Virtual camera<i className={`led ${state?.virtualCam.active ? "good" : ""}`} />{state?.virtualCam.active ? "On" : "Off"}</button>
-        <button onClick={outputs}><Mic />Virtual mic<i className={`led ${state?.virtualMic.active ? "good" : ""}`} />{state?.virtualMic.active ? "On" : "Off"}</button>
-      </div>
+      <Preview studio={studio} />
+      {!studio.signal && <EmptyStage studio={studio} {...pairing} />}
+      <Dock studio={studio} output={output} />
     </main>
-    <Deck studio={studio} tab={tab} choose={setTab} />
-    {studio.notice && <div role="status" className="notice">
-      {studio.notice.error ? <CircleAlert className="error" /> : <Check className="good" />}
-      {studio.notice.message}<button className="icon" aria-label="Dismiss" onClick={studio.dismiss}><X /></button>
-    </div>}
+    <SettingsDrawer studio={studio} output={output} />
+    {studio.notice && <Notice studio={studio} />}
   </div>;
 }
