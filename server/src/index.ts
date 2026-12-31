@@ -7,7 +7,18 @@ import { getLanIps } from "./discovery";
 import { LensLinkHub, type WsClientData } from "./hub";
 import { ensureSelfSignedCert } from "./tls";
 
-const ROOT_DIR = path.resolve(import.meta.dir, "../..");
+function resolveRootDir(): string {
+  if (process.env.LENSLINK_ROOT) {
+    return path.resolve(process.env.LENSLINK_ROOT);
+  }
+  const execDir = path.dirname(process.execPath);
+  if (existsSync(path.join(execDir, "web/desktop/dist"))) {
+    return execDir;
+  }
+  return path.resolve(import.meta.dir, "../..");
+}
+
+const ROOT_DIR = resolveRootDir();
 const DESKTOP_DIST = path.join(ROOT_DIR, "web/desktop/dist");
 const MOBILE_DIST = path.join(ROOT_DIR, "web/mobile/dist");
 
