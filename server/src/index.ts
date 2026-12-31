@@ -404,7 +404,7 @@ if (import.meta.main) {
   const conn = state.connection;
   const vcam = state.virtualCam;
   const loopbackDev = vcam.devices.find((d) => d.isLoopback);
-  console.log(`\nLensLink Studio running:`);
+  console.log(`\nslopCam running:`);
   console.log(`  Desktop UI:      http://127.0.0.1:${started.httpPort}/`);
   console.log(`  Mobile (USB):    ${conn.usbUrl}`);
   console.log(`  Mobile (Wi-Fi):  ${conn.primaryUrl}`);
@@ -418,7 +418,7 @@ if (import.meta.main) {
   console.log(`  Pairing PIN:     ${conn.pairingPin} (${conn.pinRequired ? "required" : "optional"})\n`);
 
   const shutdown = async () => {
-    console.log("\nShutting down LensLink...");
+    console.log("\nShutting down slopCam...");
     await started.stop();
     process.exit(0);
   };

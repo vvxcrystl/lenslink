@@ -817,7 +817,7 @@ class CameraStreamService : LifecycleService() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "LensLink streaming",
+            "slopCam streaming",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
             description = "Shown while the camera and microphone stream to LensLink"
@@ -856,7 +856,7 @@ class CameraStreamService : LifecycleService() {
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_lenslink)
-            .setContentTitle("LensLink camera streaming")
+            .setContentTitle("slopCam camera streaming")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

@@ -207,7 +207,7 @@ export function SettingsDrawer({ studio, output }: SettingsProps) {
       <h2>Settings</h2>
       <button className="icon" aria-label="Close settings" popoverTarget="settings" popoverTargetAction="hide"><X /></button>
     </div>
-    {!studio.online && <p>Waiting for LensLink to reconnect…</p>}
+    {!studio.online && <p>Waiting for slopCam to reconnect…</p>}
     <fieldset disabled={!studio.online}>
       <CameraPanel {...studio} />
       <ImagePanel {...studio} />

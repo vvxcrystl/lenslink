@@ -334,7 +334,7 @@ describe("V4l2VirtualCam status and detection", () => {
     const status = cam.getStatus();
     expect(cam.setupCommand).toBe(V4L2_SETUP_COMMAND);
     expect(V4L2_SETUP_COMMAND).toBe(
-      'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LensLink Camera" exclusive_caps=1',
+      'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="slopCam" exclusive_caps=1',
     );
     expect(status).toEqual({
       active: false,

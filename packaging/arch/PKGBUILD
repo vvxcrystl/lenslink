@@ -42,6 +42,8 @@ export LENSLINK_ROOT="/usr/lib/lenslink"
 exec /usr/lib/lenslink/lenslink "$@"
 EOF
 
+  ln -s lenslink "${pkgdir}/usr/bin/slopcam"
+
   install -Dm755 /dev/stdin "${pkgdir}/usr/bin/lenslink-setup-v4l2" <<'EOF'
 #!/usr/bin/env bash
 exec /usr/lib/lenslink/scripts/setup-linux-virtual-cam.sh "$@"

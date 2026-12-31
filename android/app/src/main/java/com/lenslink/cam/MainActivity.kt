@@ -443,7 +443,7 @@ private fun Header(state: StreamUiState) {
                 Box(Modifier.size(10.dp).clip(CircleShape).background(Accent))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "LensLink",
+                    text = "slopCam",
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.5).sp,

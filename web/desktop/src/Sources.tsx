@@ -57,7 +57,7 @@ function Pairing({ studio, method, choose, done }: PairingProps & { done?: () =>
   const svg = connection?.qrSvg.replaceAll("#f4f4f5", "#09090b");
   return <div className="pairing">
     <Segments label="Connection method" options={methods} value={method} change={choose} />
-    {!online || !connection ? <p role="status">{state ? "Reconnecting to LensLink…" : "Connecting to LensLink…"}</p>
+    {!online || !connection ? <p role="status">{state ? "Reconnecting to slopCam…" : "Connecting to slopCam…"}</p>
     : method === "DroidCam IP" ? <DroidCam studio={studio} done={done} />
     : <>
       {method === "Wi-Fi QR" ? <>

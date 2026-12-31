@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=LensLink Studio
-Comment=Free 4K60 phone-to-Linux virtual webcam and microphone studio
-Exec=/usr/bin/lenslink
+Name=slopCam
+Comment=Free 4K60 phone-to-Linux virtual webcam and microphone
+Exec=/usr/bin/slopcam
 Icon=lenslink
 Terminal=true
 Categories=AudioVideo;Video;Recorder;
-Keywords=webcam;droidcam;camera;android;v4l2;pipewire;
+Keywords=webcam;droidcam;slopcam;camera;android;v4l2;pipewire;

@@ -118,7 +118,7 @@ export function useCamera() {
     async function open() {
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraError(window.isSecureContext ? "This browser cannot access the camera."
-          : "Open the HTTPS link from LensLink or connect over USB to use the camera.");
+          : "Open the HTTPS link from slopCam or connect over USB to use the camera.");
         setStatus("Preview");
         return;
       }

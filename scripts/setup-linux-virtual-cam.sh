@@ -4,7 +4,7 @@ set -euo pipefail
 
 VIDEO_NR=10
 DEVICE="/dev/video${VIDEO_NR}"
-CARD_LABEL="LensLink Camera"
+CARD_LABEL="slopCam"
 MODULE_OPTIONS="devices=1 video_nr=${VIDEO_NR} card_label=\"${CARD_LABEL}\" exclusive_caps=1"
 MODULES_LOAD_FILE="/etc/modules-load.d/lenslink.conf"
 MODPROBE_FILE="/etc/modprobe.d/lenslink.conf"
@@ -160,7 +160,7 @@ else
     fi
   fi
 
-  if ! run_root modprobe v4l2loopback devices=1 video_nr=10 card_label="LensLink Camera" exclusive_caps=1; then
+  if ! run_root modprobe v4l2loopback devices=1 video_nr=10 card_label="slopCam" exclusive_caps=1; then
     echo "modprobe v4l2loopback failed. Verify the module is installed for kernel $(uname -r)." >&2
     exit 1
   fi

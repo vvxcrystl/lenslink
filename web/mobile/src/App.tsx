@@ -156,7 +156,7 @@ export function App() {
     <div className="scrim absolute inset-0" />
     <header className="hud flex items-center justify-between gap-2">
       <div className="brand flex items-center gap-2 text-lg font-semibold tracking-tight">
-        <Aperture className="accent" size={25} />LensLink
+        <Aperture className="accent" size={25} />slopCam
       </div>
       <div role="status" className="glass flex min-h-8 items-center gap-2 px-3 text-xs font-semibold">
         <span className={live ? "dot live" : "dot"} />{status}
@@ -216,12 +216,12 @@ export function App() {
       </div>
     </footer>
     {settings && <Settings camera={camera} close={() => setSettings(false)} />}
-    {pairing && <Sheet title="Pair with LensLink" close={camera.stop}>
+    {pairing && <Sheet title="Pair with slopCam" close={camera.stop}>
       <form className="flex flex-col gap-4" onSubmit={e => {
         e.preventDefault();
         camera.pair(String(new FormData(e.currentTarget).get("pin")).trim());
       }}>
-        <label htmlFor="pin" className="text-sm text-zinc-300">Enter the PIN shown in LensLink Studio.</label>
+        <label htmlFor="pin" className="text-sm text-zinc-300">Enter the PIN shown in slopCam.</label>
         <input id="pin" name="pin" type="text" inputMode="numeric" autoComplete="one-time-code"
           required pattern="[0-9]+" autoFocus className="rounded-xl bg-white/10 p-3 text-center text-2xl tracking-[.35em]" />
         {notice && <p role="alert" className="text-sm text-amber-200">{notice}</p>}

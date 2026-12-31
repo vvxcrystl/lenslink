@@ -130,7 +130,7 @@ export function App() {
         <svg viewBox="0 0 30 24" fill="none" stroke="currentColor" strokeWidth="2.6" aria-hidden="true">
           <circle cx="10.5" cy="12" r="8.6" /><circle cx="19.5" cy="12" r="8.6" />
         </svg>
-        LensLink
+        slopCam
       </div>
       <SourcePicker studio={studio} {...pairing} />
       <Outputs studio={studio} output={output} />

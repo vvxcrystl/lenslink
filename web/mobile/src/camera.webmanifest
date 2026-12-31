@@ -1,6 +1,6 @@
 {
-  "name": "LensLink Camera",
-  "short_name": "LensLink",
+  "name": "slopCam",
+  "short_name": "slopCam",
   "start_url": "/cam/",
   "scope": "/cam/",
   "display": "standalone",

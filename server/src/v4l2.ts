@@ -11,7 +11,7 @@ export type PixelFormat = "yuyv422" | "yuv420p";
 export type InputCodec = "mjpeg" | "h264";
 
 export const V4L2_SETUP_COMMAND =
-  'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="LensLink Camera" exclusive_caps=1';
+  'sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="slopCam" exclusive_caps=1';
 
 export const V4L2_LOOPBACK_SYSFS_PATH = "/sys/module/v4l2loopback";
 
@@ -19,7 +19,7 @@ export const LOW_LIGHT_BOOST_LIFT = 0.12;
 
 const MAX_STDIN_BUFFER_BYTES = 4 * 1024 * 1024;
 const DEFAULT_STOP_TIMEOUT_MS = 1500;
-const LOOPBACK_NAME_PATTERN = /v4l2loopback|lenslink|droidcam|dummy video device/i;
+const LOOPBACK_NAME_PATTERN = /v4l2loopback|slopcam|lenslink|droidcam|dummy video device/i;
 
 export interface VideoStdin {
   write(chunk: Uint8Array): number | boolean | Promise<number | boolean> | void;
@@ -413,8 +413,8 @@ export class V4l2VirtualCam {
         devicePath = opts.devicePath;
       } else {
         const preferred =
-          loopbackDevices.find((device) => /lenslink/i.test(device.label)) ??
-          loopbackDevices.find((device) => /lenslink/i.test(device.driver)) ??
+          loopbackDevices.find((device) => /slopcam|lenslink/i.test(device.label)) ??
+          loopbackDevices.find((device) => /slopcam|lenslink/i.test(device.driver)) ??
           loopbackDevices[0];
         if (!preferred) {
           throw new Error(this.missingLoopbackMessage());

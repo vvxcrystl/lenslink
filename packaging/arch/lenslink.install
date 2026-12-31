@@ -1,11 +1,11 @@
 post_install() {
   cat <<'EOF'
-==> LensLink installed!
+==> slopCam installed!
     1. Enable Linux virtual camera (/dev/video10):
          lenslink-setup-v4l2          # temporary until reboot
          lenslink-setup-v4l2 --persist # load on every boot
-    2. Start LensLink Studio:
-         lenslink
+    2. Start slopCam:
+         slopcam  (or lenslink)
        Then open http://127.0.0.1:4748/ in your browser.
     3. User data, certs, snapshots, and recordings are stored in:
          ~/.local/share/lenslink
