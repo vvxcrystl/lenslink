@@ -80,6 +80,7 @@ export class LensLinkHub {
   private lastFrameJpeg: Uint8Array | null = null;
   private lastFrameWidth = 0;
   private lastFrameHeight = 0;
+  private userDisabledVirtualCam = false;
 
   // Telemetry accumulators (reset every 1s window)
   private windowFrames = 0;
@@ -366,6 +367,23 @@ export class LensLinkHub {
       this.clearFrameCache();
     }
     this.broadcastState();
+
+    // Auto-start Linux V4L2 virtual webcam if v4l2loopback is loaded and user didn't turn it off
+    if (!this.userDisabledVirtualCam && !this.v4l2.getStatus().active) {
+      void this.v4l2
+        .detect()
+        .then((status) => {
+          if (
+            status.loopbackLoaded &&
+            status.devices.some((d) => d.isLoopback) &&
+            !this.v4l2.getStatus().active &&
+            !this.userDisabledVirtualCam
+          ) {
+            return this.startVirtualCam();
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   private removeSource(sourceId: string): void {
@@ -524,6 +542,7 @@ export class LensLinkHub {
     devicePath?: string;
     pixelFormat?: "yuyv422" | "yuv420p";
   }): Promise<VirtualCamStatus> {
+    this.userDisabledVirtualCam = false;
     const status = await this.v4l2.start({
       devicePath: opts?.devicePath,
       pixelFormat: opts?.pixelFormat,
@@ -534,6 +553,7 @@ export class LensLinkHub {
   }
 
   async stopVirtualCam(): Promise<VirtualCamStatus> {
+    this.userDisabledVirtualCam = true;
     const status = await this.v4l2.stop();
     this.broadcastState();
     return status;

@@ -400,11 +400,21 @@ export async function startLensLinkServer(
 
 if (import.meta.main) {
   const started = await startLensLinkServer();
-  const conn = started.hub.getStateSnapshot().connection;
+  const state = started.hub.getStateSnapshot();
+  const conn = state.connection;
+  const vcam = state.virtualCam;
+  const loopbackDev = vcam.devices.find((d) => d.isLoopback);
   console.log(`\nLensLink Studio running:`);
   console.log(`  Desktop UI:      http://127.0.0.1:${started.httpPort}/`);
   console.log(`  Mobile (USB):    ${conn.usbUrl}`);
   console.log(`  Mobile (Wi-Fi):  ${conn.primaryUrl}`);
+  console.log(
+    `  Virtual Camera:  ${
+      vcam.loopbackLoaded && loopbackDev
+        ? `Ready (${loopbackDev.path} — ${loopbackDev.label}, auto-starts when a phone connects)`
+        : "Not loaded — run `lenslink-setup-v4l2` to expose as a PC webcam"
+    }`,
+  );
   console.log(`  Pairing PIN:     ${conn.pairingPin} (${conn.pinRequired ? "required" : "optional"})\n`);
 
   const shutdown = async () => {
