@@ -1,0 +1,56 @@
+# Maintainer: vvxcrystl <https://github.com/vvxcrystl/lenslink>
+pkgname=lenslink
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Free, open, zero-watermark, up to 4K60 DroidCam alternative for Linux and Android"
+arch=('x86_64')
+url="https://github.com/vvxcrystl/lenslink"
+license=('MIT')
+depends=('ffmpeg' 'openssl')
+optdepends=(
+  'v4l2loopback-dkms: Linux virtual webcam device (/dev/video10)'
+  'v4l-utils: V4L2 device discovery via v4l2-ctl'
+  'pipewire-pulse: Virtual microphone via pactl and pacat'
+  'android-tools: Zero-latency USB ADB auto-bridge'
+)
+install=lenslink.install
+# Bun --compile embeds the bundle in the ELF trailer; stripping corrupts the binary.
+options=('!strip' '!debug')
+source=(
+  "lenslink-v${pkgver}-linux-x86_64.tar.gz"
+  "lenslink.desktop"
+  "lenslink.svg"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+package() {
+  local src="${srcdir}/lenslink-linux-x86_64"
+
+  install -d "${pkgdir}/usr/lib/lenslink/web/desktop"
+  install -d "${pkgdir}/usr/lib/lenslink/web/mobile"
+  install -d "${pkgdir}/usr/lib/lenslink/scripts"
+
+  install -Dm755 "${src}/lenslink" "${pkgdir}/usr/lib/lenslink/lenslink"
+  cp -a "${src}/web/desktop/dist" "${pkgdir}/usr/lib/lenslink/web/desktop/dist"
+  cp -a "${src}/web/mobile/dist" "${pkgdir}/usr/lib/lenslink/web/mobile/dist"
+  install -Dm755 "${src}/scripts/setup-linux-virtual-cam.sh" \
+    "${pkgdir}/usr/lib/lenslink/scripts/setup-linux-virtual-cam.sh"
+
+  install -Dm755 /dev/stdin "${pkgdir}/usr/bin/lenslink" <<'EOF'
+#!/usr/bin/env bash
+export LENSLINK_ROOT="/usr/lib/lenslink"
+exec /usr/lib/lenslink/lenslink "$@"
+EOF
+
+  install -Dm755 /dev/stdin "${pkgdir}/usr/bin/lenslink-setup-v4l2" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/lib/lenslink/scripts/setup-linux-virtual-cam.sh "$@"
+EOF
+
+  install -Dm644 "${srcdir}/lenslink.desktop" \
+    "${pkgdir}/usr/share/applications/lenslink.desktop"
+  install -Dm644 "${srcdir}/lenslink.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/lenslink.svg"
+  install -Dm644 "${src}/README.md" \
+    "${pkgdir}/usr/share/doc/lenslink/README.md"
+}

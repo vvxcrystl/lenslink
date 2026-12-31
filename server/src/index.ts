@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Server } from "bun";
 import type { CameraControls, DroidCamConnectRequest } from "@lenslink/shared";
@@ -18,7 +19,19 @@ function resolveRootDir(): string {
   return path.resolve(import.meta.dir, "../..");
 }
 
+function resolveStateBaseDir(rootDir: string): string {
+  if (process.env.LENSLINK_DATA_DIR) {
+    return path.resolve(process.env.LENSLINK_DATA_DIR);
+  }
+  if (rootDir.startsWith("/usr/") || rootDir.startsWith("/opt/")) {
+    const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+    return path.join(xdg, "lenslink");
+  }
+  return rootDir;
+}
+
 const ROOT_DIR = resolveRootDir();
+const STATE_BASE_DIR = resolveStateBaseDir(ROOT_DIR);
 const DESKTOP_DIST = path.join(ROOT_DIR, "web/desktop/dist");
 const MOBILE_DIST = path.join(ROOT_DIR, "web/mobile/dist");
 
@@ -303,10 +316,10 @@ export async function startLensLinkServer(
         ? Number(process.env.LENSLINK_HTTPS_PORT ?? requestedHttpPort + 1)
         : null;
 
-  const certDir = opts.certDir ?? path.join(ROOT_DIR, ".certs");
-  const dataDir = opts.dataDir ?? path.join(ROOT_DIR, "data");
-  const recordingsDir = opts.recordingsDir ?? path.join(ROOT_DIR, "recordings");
-  const snapshotsDir = opts.snapshotsDir ?? path.join(ROOT_DIR, "snapshots");
+  const certDir = opts.certDir ?? path.join(STATE_BASE_DIR, ".certs");
+  const dataDir = opts.dataDir ?? path.join(STATE_BASE_DIR, "data");
+  const recordingsDir = opts.recordingsDir ?? path.join(STATE_BASE_DIR, "recordings");
+  const snapshotsDir = opts.snapshotsDir ?? path.join(STATE_BASE_DIR, "snapshots");
 
   let tlsCert: { key: string; cert: string } | null = null;
   if (enableTls && requestedHttpsPort !== null) {
