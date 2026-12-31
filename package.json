@@ -1,0 +1,19 @@
+{
+  "name": "lenslink",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free, open, zero-watermark, 4K60 phone-to-PC webcam and microphone studio (DroidCam replacement + legacy DroidCam client).",
+  "workspaces": [
+    "shared",
+    "server",
+    "web/desktop",
+    "web/mobile"
+  ],
+  "scripts": {
+    "dev": "bun run --cwd server dev",
+    "start": "bun run --cwd server start",
+    "build:web": "bun run --cwd web/desktop build && bun run --cwd web/mobile build",
+    "typecheck": "bun run --cwd server typecheck && bun run --cwd web/desktop typecheck && bun run --cwd web/mobile typecheck",
+    "test": "bun test server/tests"
+  }
+}
