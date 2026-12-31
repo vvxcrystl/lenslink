@@ -83,6 +83,7 @@ export class LensLinkHub {
 
   // Telemetry accumulators (reset every 1s window)
   private windowFrames = 0;
+  private windowAudioFrames = 0;
   private windowBytes = 0;
   private windowLatencySum = 0;
   private windowLatencyCount = 0;
@@ -206,6 +207,8 @@ export class LensLinkHub {
         ? Math.max(0, Math.floor((now - this.streamStartedAt) / 1000))
         : 0;
 
+    const audioLevel = this.windowAudioFrames > 0 ? this.telemetry.audioLevel : 0;
+
     this.telemetry = {
       ...this.telemetry,
       sourceId: this.activeSourceId,
@@ -216,6 +219,7 @@ export class LensLinkHub {
       height: this.lastFrameHeight,
       framesReceived: this.totalFramesReceived,
       framesDropped: this.totalFramesDropped,
+      audioLevel,
       uptimeSec,
       updatedAt: now,
     };
@@ -230,6 +234,7 @@ export class LensLinkHub {
     }
 
     this.windowFrames = 0;
+    this.windowAudioFrames = 0;
     this.windowBytes = 0;
     this.windowLatencySum = 0;
     this.windowLatencyCount = 0;
@@ -329,11 +334,23 @@ export class LensLinkHub {
     return this.getStateSnapshot();
   }
 
+  private clearFrameCache(): void {
+    this.lastFrameJpeg = null;
+    this.lastFrameWidth = 0;
+    this.lastFrameHeight = 0;
+    this.telemetry.audioLevel = 0;
+    this.windowAudioFrames = 0;
+  }
+
   selectSource(sourceId: string | null): StudioStateSnapshot {
     if (sourceId === null) {
       this.activeSourceId = null;
       this.streamStartedAt = null;
+      this.clearFrameCache();
     } else if (this.sources.has(sourceId)) {
+      if (this.activeSourceId !== sourceId) {
+        this.clearFrameCache();
+      }
       this.activeSourceId = sourceId;
       this.streamStartedAt = Date.now();
     }
@@ -346,6 +363,7 @@ export class LensLinkHub {
     if (!this.activeSourceId) {
       this.activeSourceId = info.id;
       this.streamStartedAt = Date.now();
+      this.clearFrameCache();
     }
     this.broadcastState();
   }
@@ -358,6 +376,7 @@ export class LensLinkHub {
       const next = this.sources.keys().next().value ?? null;
       this.activeSourceId = next;
       this.streamStartedAt = next ? Date.now() : null;
+      this.clearFrameCache();
     }
     this.broadcastState();
   }
@@ -372,8 +391,20 @@ export class LensLinkHub {
     if (sourceId !== this.activeSourceId) return;
 
     this.lastFrameJpeg = jpeg;
+    const dimsChanged =
+      (width > 0 && width !== this.lastFrameWidth) ||
+      (height > 0 && height !== this.lastFrameHeight);
     if (width > 0) this.lastFrameWidth = width;
     if (height > 0) this.lastFrameHeight = height;
+
+    if (dimsChanged) {
+      const src = this.sources.get(sourceId);
+      if (src) {
+        src.width = this.lastFrameWidth;
+        src.height = this.lastFrameHeight;
+        this.broadcastState();
+      }
+    }
 
     this.totalFramesReceived++;
     this.windowFrames++;
@@ -424,6 +455,7 @@ export class LensLinkHub {
   ): void {
     if (sourceId !== this.activeSourceId) return;
     const rms = this.mic.writeAudio(pcm, sampleRate, channels);
+    this.windowAudioFrames++;
     this.telemetry.audioLevel = rms;
     this.telemetry.audioSampleRate = sampleRate;
   }
@@ -526,9 +558,16 @@ export class LensLinkHub {
   }
 
   async startRecording(opts?: { format?: "mp4" | "webm" }): Promise<RecordingStatus> {
+    const activeSource = this.activeSourceId ? this.sources.get(this.activeSourceId) : undefined;
+    const effectiveFps =
+      this.telemetry.fps > 0
+        ? this.telemetry.fps
+        : activeSource && activeSource.fps > 0
+          ? activeSource.fps
+          : this.controls.fps;
     const status = await this.recorder.startRecording({
       format: opts?.format ?? "mp4",
-      fps: this.controls.fps,
+      fps: Math.max(1, Math.min(120, Math.round(effectiveFps))),
     });
     this.broadcastState();
     return status;
@@ -582,19 +621,29 @@ export class LensLinkHub {
 
   onWsMessage(ws: ServerWebSocket<WsClientData>, message: string | Buffer | Uint8Array): void {
     if (typeof message === "string") {
-      let parsed: WsMessage;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(message) as WsMessage;
+        parsed = JSON.parse(message);
       } catch {
         this.sendJson(ws, { type: "error", message: "Invalid JSON message" });
         return;
       }
-      this.handleWsJson(ws, parsed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.sendJson(ws, { type: "error", message: "Invalid JSON message object" });
+        ws.close(1008, "Invalid message");
+        return;
+      }
+      try {
+        this.handleWsJson(ws, parsed as WsMessage);
+      } catch {
+        this.sendJson(ws, { type: "error", message: "Malformed WebSocket message" });
+        ws.close(1008, "Malformed message");
+      }
       return;
     }
 
     // Binary video/audio frame from camera client
-    if (ws.data.role !== "camera" || !ws.data.sourceId) return;
+    if (!ws.data.authenticated || ws.data.role !== "camera" || !ws.data.sourceId) return;
     const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
     const decoded = decodeBinaryFrame(bytes);
     if (!decoded) return;
@@ -614,10 +663,38 @@ export class LensLinkHub {
     }
   }
 
+  private isLoopbackAddress(ip: string): boolean {
+    return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+  }
+
+  private getSanitizedCameraState(): StudioStateSnapshot {
+    const snap = this.getStateSnapshot();
+    return {
+      ...snap,
+      connection: {
+        ...snap.connection,
+        pairingPin: "",
+      },
+    };
+  }
+
   private handleWsJson(ws: ServerWebSocket<WsClientData>, msg: WsMessage): void {
     switch (msg.type) {
       case "hello": {
+        if (ws.data.role !== null) {
+          this.sendJson(ws, { type: "error", message: "Already authenticated on this connection" });
+          return;
+        }
+
         if (msg.role === "studio") {
+          if (!this.isLoopbackAddress(ws.data.ip)) {
+            this.sendJson(ws, {
+              type: "error",
+              message: "Studio control connections are restricted to localhost",
+            });
+            ws.close(1008, "Studio forbidden");
+            return;
+          }
           ws.data.role = "studio";
           ws.data.authenticated = true;
           this.studioClients.add(ws);
@@ -630,11 +707,13 @@ export class LensLinkHub {
         }
 
         if (msg.role === "camera") {
-          if (this.pinRequired && msg.pin !== this.pairingPin) {
+          const pin = typeof msg.pin === "string" ? msg.pin : "";
+          if (this.pinRequired && pin !== this.pairingPin) {
             this.sendJson(ws, {
               type: "error",
               message: "Invalid or missing pairing PIN",
             });
+            ws.close(1008, "Invalid PIN");
             return;
           }
           const sourceId = `cam-${randomBytes(4).toString("hex")}`;
@@ -643,20 +722,27 @@ export class LensLinkHub {
           ws.data.authenticated = true;
           this.cameraSockets.set(sourceId, ws);
 
-          const isLocalhost =
-            ws.data.ip === "127.0.0.1" ||
-            ws.data.ip === "::1" ||
-            ws.data.ip === "::ffff:127.0.0.1";
+          const isLocalhost = this.isLoopbackAddress(ws.data.ip);
           const transport: CameraSourceInfo["transport"] = isLocalhost
             ? "usb-adb"
             : ws.data.isHttps
               ? "wifi-https"
               : "wifi-http";
-          const kind: SourceKind = msg.kind ?? "mobile-web";
+          const allowedKinds: ReadonlySet<string> = new Set([
+            "mobile-web",
+            "android-native",
+            "droidcam-legacy",
+            "simulator",
+          ]);
+          const kind: SourceKind =
+            typeof msg.kind === "string" && allowedKinds.has(msg.kind)
+              ? (msg.kind as SourceKind)
+              : "mobile-web";
+          const rawName = typeof msg.name === "string" ? msg.name.trim().slice(0, 80) : "";
 
           this.addSource({
             id: sourceId,
-            name: msg.name?.trim() || (isLocalhost ? "USB Phone Camera" : "Phone Camera"),
+            name: rawName || (isLocalhost ? "USB Phone Camera" : "Phone Camera"),
             kind,
             connected: true,
             active: this.activeSourceId === null,
@@ -672,7 +758,7 @@ export class LensLinkHub {
           this.sendJson(ws, {
             type: "welcome",
             clientId: sourceId,
-            state: this.getStateSnapshot(),
+            state: this.getSanitizedCameraState(),
           });
           this.sendJson(ws, {
             type: "controls:update",
@@ -683,19 +769,29 @@ export class LensLinkHub {
       }
 
       case "controls:update": {
+        if (!ws.data.authenticated || ws.data.role !== "studio") {
+          this.sendJson(ws, { type: "error", message: "Studio role required" });
+          return;
+        }
+        if (!msg.patch || typeof msg.patch !== "object" || Array.isArray(msg.patch)) return;
         void this.updateControls(msg.patch);
         return;
       }
 
       case "source:select": {
-        this.selectSource(msg.sourceId);
+        if (!ws.data.authenticated || ws.data.role !== "studio") {
+          this.sendJson(ws, { type: "error", message: "Studio role required" });
+          return;
+        }
+        const sourceId = typeof msg.sourceId === "string" ? msg.sourceId : null;
+        this.selectSource(sourceId);
         return;
       }
 
       case "capabilities": {
-        if (ws.data.role === "camera" && ws.data.sourceId) {
+        if (ws.data.authenticated && ws.data.role === "camera" && ws.data.sourceId) {
           const src = this.sources.get(ws.data.sourceId);
-          if (src) {
+          if (src && msg.capabilities && typeof msg.capabilities === "object") {
             src.capabilities = msg.capabilities;
             this.broadcastState();
           }
@@ -704,7 +800,7 @@ export class LensLinkHub {
       }
 
       case "ping": {
-        this.sendJson(ws, { type: "pong", ts: msg.ts });
+        this.sendJson(ws, { type: "pong", ts: typeof msg.ts === "number" ? msg.ts : Date.now() });
         return;
       }
 

@@ -260,6 +260,18 @@ describe("CameraSimulator", () => {
     expect(sim.isRunning()).toBe(false);
   }, 20000);
 
+  test("caps oversized dimensions to 3840x2160", async () => {
+    const sim = new CameraSimulator({ onFrame() {} });
+    try {
+      await sim.start({ width: 8000, height: 5000, fps: 15 });
+      expect(sim.isRunning()).toBe(true);
+      expect(sim.getDimensions()).toEqual({ width: 3840, height: 2160, fps: 15 });
+    } finally {
+      await sim.stop();
+    }
+    expect(sim.isRunning()).toBe(false);
+  }, 20000);
+
   test("can restart with new dimensions after stopping", async () => {
     const frames: Array<{ jpeg: Uint8Array; width: number; height: number }> = [];
     let resolveFrame!: () => void;

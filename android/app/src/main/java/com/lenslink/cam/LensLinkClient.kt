@@ -9,6 +9,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
@@ -31,6 +32,9 @@ enum class ConnectionState { DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING }
  *   after any unexpected close, handshake failure, or handshake timeout.
  * - Sends `hello` (role `camera`, kind `android-native`) on every open, with a fresh
  *   payload from [helloProvider] so the current [CameraCapabilities] are always announced.
+ * - Reports [ConnectionState.CONNECTED] and accepts binary frames only after the hub
+ *   replies with a `welcome` JSON message. A server `error` (for example a rejected PIN)
+ *   disconnects cleanly instead of reconnecting.
  * - When [allowSelfSignedTls] is true, `wss://` connections accept self-signed
  *   certificates and skip hostname verification. This is meant for a desktop hub on
  *   the local LAN; leave it off for public endpoints.
@@ -52,6 +56,7 @@ class LensLinkClient(
     private var helloProvider: (() -> String)? = null
     private var socket: WebSocket? = null
     private var isOpen = false
+    private var welcomed = false
     private var reconnectAttempt = 0
     private var pendingReconnect: ScheduledFuture<*>? = null
     private val scheduler: ScheduledExecutorService =
@@ -62,7 +67,7 @@ class LensLinkClient(
     private val httpClient: OkHttpClient by lazy { buildHttpClient(allowSelfSignedTls) }
 
     val isConnected: Boolean
-        get() = synchronized(lock) { isOpen && socket != null }
+        get() = synchronized(lock) { isOpen && welcomed && socket != null }
 
     /**
      * Starts (or restarts) the connection. Returns false if [endpoint] is not a valid
@@ -89,6 +94,7 @@ class LensLinkClient(
             previousWasOpen = isOpen
             socket = null
             isOpen = false
+            welcomed = false
             pendingReconnect?.cancel(false)
             pendingReconnect = null
             shouldReconnect = true
@@ -119,6 +125,7 @@ class LensLinkClient(
             previousWasOpen = isOpen
             socket = null
             isOpen = false
+            welcomed = false
             reconnectAttempt = 0
         }
         if (previous != null) {
@@ -144,7 +151,7 @@ class LensLinkClient(
     }
 
     fun sendBinary(frame: ByteArray): Boolean {
-        val ws = synchronized(lock) { if (isOpen) socket else null } ?: return false
+        val ws = synchronized(lock) { if (isOpen && welcomed) socket else null } ?: return false
         return try {
             ws.send(frame.toByteString())
         } catch (e: Exception) {
@@ -179,6 +186,7 @@ class LensLinkClient(
                 if (socket !== ws) {
                     socket = ws
                     isOpen = false
+                    welcomed = false
                 }
                 true
             }
@@ -215,6 +223,7 @@ class LensLinkClient(
             if (socket == null && pendingReconnect != null) return
             socket = null
             isOpen = false
+            welcomed = false
             reconnectAttempt += 1
             val delayMs = backoffMs(reconnectAttempt)
             pendingReconnect?.cancel(false)
@@ -229,6 +238,28 @@ class LensLinkClient(
             retryMessage = "$reason — retrying in $seconds"
         }
         retryMessage?.let { notifyState(ConnectionState.RECONNECTING, it) }
+    }
+
+    /** Server sent an error (for example a bad PIN): close cleanly and stop reconnecting. */
+    private fun rejectFromServer(gen: Int, webSocket: WebSocket, detail: String) {
+        synchronized(lock) {
+            if (gen != generation || !shouldReconnect) return
+            shouldReconnect = false
+            generation += 1
+            pendingReconnect?.cancel(false)
+            pendingReconnect = null
+            if (socket === webSocket) {
+                socket = null
+                isOpen = false
+                welcomed = false
+            }
+        }
+        try {
+            webSocket.close(1000, "Server rejected connection")
+        } catch (_: Exception) {
+            webSocket.cancel()
+        }
+        notifyState(ConnectionState.DISCONNECTED, detail)
     }
 
     private fun backoffMs(attempt: Int): Long = when (attempt) {
@@ -251,13 +282,12 @@ class LensLinkClient(
         override fun onOpen(webSocket: WebSocket, response: Response) {
             var accepted = false
             var hello: String? = null
-            var connectedUrl = ""
             synchronized(lock) {
                 if (gen == generation && shouldReconnect && (socket == null || socket === webSocket)) {
                     socket = webSocket
                     isOpen = true
+                    welcomed = false
                     reconnectAttempt = 0
-                    connectedUrl = url.orEmpty()
                     hello = try {
                         helloProvider?.invoke()
                     } catch (e: Exception) {
@@ -271,7 +301,8 @@ class LensLinkClient(
                 webSocket.close(1000, "Superseded")
                 return
             }
-            notifyState(ConnectionState.CONNECTED, connectedUrl)
+            // Transport is open, but stay in CONNECTING until the hub sends "welcome".
+            notifyState(ConnectionState.CONNECTING, "Awaiting welcome from desktop hub…")
             if (hello != null && !webSocket.send(hello!!)) {
                 Log.w(TAG, "Failed to enqueue hello")
             }
@@ -280,6 +311,36 @@ class LensLinkClient(
         override fun onMessage(webSocket: WebSocket, text: String) {
             val current = synchronized(lock) { gen == generation && shouldReconnect }
             if (!current) return
+            val json = try {
+                JSONObject(text)
+            } catch (_: Exception) {
+                null
+            }
+            val type = json?.optString("type").orEmpty()
+            if (type == "error") {
+                val message = json?.optString("message").orEmpty().ifBlank {
+                    "Desktop hub rejected the connection"
+                }
+                try {
+                    listener.onMessage(text)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Listener failed on message", e)
+                }
+                rejectFromServer(gen, webSocket, message)
+                return
+            }
+            if (type == "welcome") {
+                var nowConnected = false
+                var connectedUrl = ""
+                synchronized(lock) {
+                    if (gen == generation && shouldReconnect && isOpen && socket === webSocket && !welcomed) {
+                        welcomed = true
+                        nowConnected = true
+                        connectedUrl = url.orEmpty()
+                    }
+                }
+                if (nowConnected) notifyState(ConnectionState.CONNECTED, connectedUrl)
+            }
             try {
                 listener.onMessage(text)
             } catch (e: Exception) {

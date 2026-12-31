@@ -123,8 +123,10 @@ object Protocol {
 
     /** Decodes the 13-byte header. Returns null for short buffers or unknown frame types. */
     fun decodeHeader(bytes: ByteArray, offset: Int = 0): FrameHeader? {
-        if (bytes.size - offset < BINARY_HEADER_BYTES) return null
-        val buf = ByteBuffer.wrap(bytes, offset, BINARY_HEADER_BYTES).order(ByteOrder.BIG_ENDIAN)
+        if (offset < 0 || bytes.size - offset < BINARY_HEADER_BYTES) return null
+        val buf = ByteBuffer.wrap(bytes, offset, BINARY_HEADER_BYTES)
+            .slice()
+            .order(ByteOrder.BIG_ENDIAN)
         val type = buf.get(0).toInt() and 0xFF
         if (type != FRAME_TYPE_VIDEO_JPEG && type != FRAME_TYPE_AUDIO_PCM16 && type != FRAME_TYPE_VIDEO_H264) {
             return null

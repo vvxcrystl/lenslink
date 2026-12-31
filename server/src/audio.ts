@@ -242,6 +242,7 @@ export class VirtualMic {
 
   private moduleIds: string[] = [];
   private process: SpawnedProcess | null = null;
+  private operationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     commandRunnerOrOptions?: CommandRunner | VirtualMicOptions,
@@ -392,12 +393,28 @@ export class VirtualMic {
     return stdout ? stdout.split(/\s+/)[0] : "";
   }
 
-  async start(opts?: { sampleRate?: number; channels?: number }): Promise<VirtualMicStatus> {
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.operationQueue.then(operation, operation);
+    this.operationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  start(opts?: { sampleRate?: number; channels?: number }): Promise<VirtualMicStatus> {
+    return this.enqueue(() => this.startLocked(opts));
+  }
+
+  private async startLocked(opts?: {
+    sampleRate?: number;
+    channels?: number;
+  }): Promise<VirtualMicStatus> {
     const sampleRate = opts?.sampleRate ?? DEFAULT_SAMPLE_RATE;
     const channels = opts?.channels ?? DEFAULT_CHANNELS;
 
     if (this.active || this.process || this.moduleIds.length > 0) {
-      await this.stop();
+      await this.stopLocked();
     }
 
     this.sampleRate = sampleRate;
@@ -473,7 +490,11 @@ export class VirtualMic {
     if (opts.noiseSuppression !== undefined) this.noiseSuppression = opts.noiseSuppression;
   }
 
-  async stop(): Promise<VirtualMicStatus> {
+  stop(): Promise<VirtualMicStatus> {
+    return this.enqueue(() => this.stopLocked());
+  }
+
+  private async stopLocked(): Promise<VirtualMicStatus> {
     this.stopProcess();
     this.active = false;
     this.sourceName = null;

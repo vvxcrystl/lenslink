@@ -444,6 +444,45 @@ describe("VirtualMic lifecycle", () => {
     expect(active.sampleRate).toBe(16000);
   });
 
+  test("serializes concurrent starts so modules and pacat processes do not leak", async () => {
+    let nextModuleId = 100;
+    const harness = createHarness(async (command, args) => {
+      if (command === "pactl" && args[0] === "info") {
+        return ok("Server Name: PulseAudio (on PipeWire 1.0.15)\n");
+      }
+      if (command === "pactl" && args[0] === "load-module") {
+        await Bun.sleep(5);
+        return ok(`${nextModuleId++}\n`);
+      }
+      if (command === "pactl" && args[0] === "unload-module") {
+        return ok();
+      }
+      return fail(`unexpected command: ${command} ${args.join(" ")}`);
+    });
+    const mic = new VirtualMic(harness.runner, harness.spawner);
+
+    const [first, second] = await Promise.all([
+      mic.start({ sampleRate: 48000, channels: 1 }),
+      mic.start({ sampleRate: 16000, channels: 1 }),
+    ]);
+
+    expect(first.active).toBe(true);
+    expect(second.active).toBe(true);
+    expect(harness.processes).toHaveLength(2);
+    expect(harness.processes[0]!.process.killed).toBe(true);
+    expect(harness.processes[1]!.process.killed).toBe(false);
+
+    const unloadCalls = harness.commands.filter((call) => call.args[0] === "unload-module");
+    expect(unloadCalls).toEqual([
+      { command: "pactl", args: ["unload-module", "101"] },
+      { command: "pactl", args: ["unload-module", "100"] },
+    ]);
+
+    const status = mic.getStatus();
+    expect(status.active).toBe(true);
+    expect(status.sampleRate).toBe(16000);
+  });
+
   test("supports injectable runner/spawner via options object and object interfaces", async () => {
     const calls: string[] = [];
     const runner = {

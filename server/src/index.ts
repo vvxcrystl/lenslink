@@ -50,9 +50,49 @@ function serveStaticFile(baseDir: string, relPath: string): Response | null {
   return null;
 }
 
-async function readJsonBody<T>(req: Request): Promise<T> {
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+const MAX_WS_PAYLOAD_BYTES = 10 * 1024 * 1024;
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function isAllowedOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true; // Non-browser native/CLI clients omit Origin
+  let parsedOrigin: URL;
   try {
-    return (await req.json()) as T;
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+  const hostHeader = req.headers.get("host");
+  if (hostHeader) {
+    try {
+      const parsedHost = new URL(`http://${hostHeader}`);
+      if (parsedOrigin.hostname === parsedHost.hostname) return true;
+    } catch {
+      // fall through
+    }
+  }
+  return (
+    parsedOrigin.hostname === "localhost" ||
+    parsedOrigin.hostname === "127.0.0.1" ||
+    parsedOrigin.hostname === "[::1]"
+  );
+}
+
+async function readJsonBody<T>(req: Request): Promise<T> {
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+    throw new Error("Request body too large");
+  }
+  const text = await req.text();
+  if (text.length > MAX_JSON_BODY_BYTES) {
+    throw new Error("Request body too large");
+  }
+  try {
+    return JSON.parse(text) as T;
   } catch {
     throw new Error("Invalid JSON request body");
   }
@@ -65,6 +105,9 @@ function makeFetchHandler(hub: LensLinkHub, isHttps: boolean) {
 
     // WebSocket upgrade
     if (pathname === "/ws") {
+      if (!isAllowedOrigin(req)) {
+        return new Response("Forbidden origin", { status: 403 });
+      }
       const ip = server.requestIP(req)?.address ?? "127.0.0.1";
       const upgraded = server.upgrade(req, {
         data: {
@@ -82,14 +125,27 @@ function makeFetchHandler(hub: LensLinkHub, isHttps: boolean) {
 
     // REST API
     if (pathname.startsWith("/api/")) {
+      if (pathname === "/api/health" && req.method === "GET") {
+        return Response.json({
+          ok: true,
+          service: "lenslink",
+          https: isHttps,
+        });
+      }
+
+      const clientIp = server.requestIP(req)?.address ?? "";
+      if (!isLoopbackIp(clientIp)) {
+        return Response.json(
+          { error: "Studio API is restricted to localhost" },
+          { status: 403 },
+        );
+      }
+
+      if ((req.method === "POST" || req.method === "DELETE") && !isAllowedOrigin(req)) {
+        return Response.json({ error: "Forbidden origin" }, { status: 403 });
+      }
+
       try {
-        if (pathname === "/api/health" && req.method === "GET") {
-          return Response.json({
-            ok: true,
-            service: "lenslink",
-            https: isHttps,
-          });
-        }
 
         if (pathname === "/api/state" && req.method === "GET") {
           return Response.json(hub.getStateSnapshot());
@@ -194,8 +250,12 @@ function makeFetchHandler(hub: LensLinkHub, isHttps: boolean) {
       }
     }
 
-    // Saved snapshot files
+    // Saved snapshot files (localhost only)
     if (pathname.startsWith("/snapshots/") && req.method === "GET") {
+      const clientIp = server.requestIP(req)?.address ?? "";
+      if (!isLoopbackIp(clientIp)) {
+        return new Response("Forbidden", { status: 403 });
+      }
       const filename = decodeURIComponent(pathname.slice("/snapshots/".length));
       const filePath = hub.recorder.getSnapshotFilePath(filename);
       if (!filePath) return new Response("Not found", { status: 404 });
@@ -244,6 +304,7 @@ export async function startLensLinkServer(
   }
 
   const wsHandlers = {
+    maxPayloadLength: MAX_WS_PAYLOAD_BYTES,
     open(ws: import("bun").ServerWebSocket<WsClientData>) {
       hub.onWsOpen(ws);
     },

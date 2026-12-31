@@ -17,11 +17,12 @@ export function Switch({ label, checked, change, disabled, children }: {
   </button>;
 }
 
-export function Segments<T extends string | number>({ label, options, value, change, format = String }: {
+export function Segments<T extends string | number>({ label, options, value, change, disabled, format = String }: {
   label: string; options: readonly T[]; value: T; change: (value: T) => void; format?: (value: T) => string;
+  disabled?: boolean;
 }) {
   return <div role="group" aria-label={label} className="segments">
-    {options.map(option => <button type="button" key={option} aria-pressed={value === option}
+    {options.map(option => <button type="button" key={option} aria-pressed={value === option} disabled={disabled}
       onClick={() => change(option)}>{format(option)}</button>)}
   </div>;
 }

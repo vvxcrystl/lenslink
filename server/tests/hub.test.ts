@@ -175,4 +175,45 @@ describe("LensLink server & hub integration", () => {
     expect(errMsg.type).toBe("error");
     badCam.close();
   });
+
+  it("rejects cross-origin POSTs, unauthenticated WS controls, and malformed WS hello payloads without crashing", async () => {
+    const csrfRes = await fetch(`${baseUrl}/api/controls`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example.com",
+      },
+      body: JSON.stringify({ torch: false }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    const unauthWs = new WebSocket(wsUrl);
+    await new Promise<void>((res) => (unauthWs.onopen = () => res()));
+    const unauthErr = new Promise<WsMessage>((resolve) => {
+      unauthWs.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") resolve(JSON.parse(ev.data) as WsMessage);
+      });
+    });
+    unauthWs.send(JSON.stringify({ type: "controls:update", patch: { fps: 15 } }));
+    const msg = await unauthErr;
+    expect(msg.type).toBe("error");
+    unauthWs.close();
+
+    // Non-string name must not crash the server
+    const malformedWs = new WebSocket(wsUrl);
+    await new Promise<void>((res) => (malformedWs.onopen = () => res()));
+    const malformedReply = new Promise<WsMessage>((resolve) => {
+      malformedWs.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") resolve(JSON.parse(ev.data) as WsMessage);
+      });
+    });
+    malformedWs.send(JSON.stringify({ type: "hello", role: "camera", name: 12345 }));
+    const reply = await malformedReply;
+    // Either error (PIN required from previous test) or welcome — server stays alive
+    expect(reply.type === "error" || reply.type === "welcome").toBe(true);
+    malformedWs.close();
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    expect(healthRes.status).toBe(200);
+  });
 });

@@ -87,7 +87,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -188,7 +188,7 @@ private fun LensLinkScreen(activity: ComponentActivity) {
         mutableStateOf(prefs.getString(KEY_WIFI_URL, DEFAULT_WIFI_URL) ?: DEFAULT_WIFI_URL)
     }
     var pin by rememberSaveable { mutableStateOf(prefs.getString(KEY_PIN, "") ?: "") }
-    var allowSelfSigned by rememberSaveable { mutableStateOf(prefs.getBoolean(KEY_TLS, true)) }
+    var allowSelfSigned by rememberSaveable { mutableStateOf(prefs.getBoolean(KEY_TLS, false)) }
     var preset by rememberSaveable { mutableStateOf(prefs.getString(KEY_PRESET, PRESET_USB) ?: PRESET_USB) }
     var urlError by remember { mutableStateOf<String?>(null) }
     var permissionNote by remember { mutableStateOf<String?>(null) }
@@ -267,11 +267,23 @@ private fun LensLinkScreen(activity: ComponentActivity) {
 
     fun requestStart() {
         val trimmed = url.trim()
+        val validEndpoint = try {
+            if (trimmed.startsWith("ws://", ignoreCase = true) ||
+                trimmed.startsWith("wss://", ignoreCase = true)
+            ) {
+                Request.Builder().url(trimmed).build()
+                true
+            } else {
+                false
+            }
+        } catch (_: IllegalArgumentException) {
+            false
+        }
         val error = when {
             trimmed.isEmpty() -> "Enter a WebSocket URL."
             !trimmed.startsWith("ws://", ignoreCase = true) && !trimmed.startsWith("wss://", ignoreCase = true) ->
                 "URL must start with ws:// or wss://"
-            trimmed.toHttpUrlOrNull() == null -> "Enter a valid host and port, e.g. ws://127.0.0.1:4748/ws"
+            !validEndpoint -> "Enter a valid host and port, e.g. ws://127.0.0.1:4748/ws"
             else -> null
         }
         urlError = error
@@ -580,7 +592,7 @@ private fun ConnectionCard(
             Column(Modifier.weight(1f)) {
                 Text("Allow self-signed TLS (wss://)", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
                 Text(
-                    "Accepts a local self-signed certificate from your desktop hub. Leave off on untrusted networks.",
+                    "Accepts a local self-signed certificate from your desktop hub. Off by default; enable only for your own LAN hub.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )

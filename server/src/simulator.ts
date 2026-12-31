@@ -20,12 +20,14 @@ export interface CameraSimulatorDimensions {
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 720;
 const DEFAULT_FPS = 30;
+const MAX_WIDTH = 3840;
+const MAX_HEIGHT = 2160;
 
-function evenDimension(value: number | undefined, fallback: number): number {
+function evenDimension(value: number | undefined, fallback: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return fallback;
   }
-  return Math.max(2, Math.floor(value / 2) * 2);
+  return Math.min(max, Math.max(2, Math.floor(value / 2) * 2));
 }
 
 function normalizeFps(value: number | undefined, fallback: number): number {
@@ -92,12 +94,13 @@ export class CameraSimulator {
   async start(opts?: CameraSimulatorStartOptions): Promise<void> {
     if (this.running) return;
 
-    const width = evenDimension(opts?.width, DEFAULT_WIDTH);
-    const height = evenDimension(opts?.height, DEFAULT_HEIGHT);
+    const width = evenDimension(opts?.width, DEFAULT_WIDTH, MAX_WIDTH);
+    const height = evenDimension(opts?.height, DEFAULT_HEIGHT, MAX_HEIGHT);
     const fps = normalizeFps(opts?.fps, DEFAULT_FPS);
     this.dimensions = { width, height, fps };
 
     const args = [
+      "-re",
       "-f",
       "lavfi",
       "-i",

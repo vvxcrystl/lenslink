@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MediaRecorderService } from "../src/recorder";
@@ -190,6 +197,73 @@ describe("MediaRecorderService recording", () => {
       expect(stream.width).toBe(320);
       expect(stream.height).toBe(240);
     }
+  });
+
+  test("drops frames while stdin is backpressured and resumes after drain", async () => {
+    const service = new MediaRecorderService({ recordingsDir, snapshotsDir });
+    const jpeg = sampleJpeg();
+    await service.startRecording({ format: "mp4", fps: 30 });
+
+    const internals = service as unknown as {
+      stdin: {
+        write(chunk: Uint8Array): boolean;
+        emit(event: string): boolean;
+      } | null;
+    };
+    const stdin = internals.stdin!;
+    const originalWrite = stdin.write.bind(stdin);
+    let acceptWrites = false;
+    let writeCalls = 0;
+    stdin.write = (chunk: Uint8Array) => {
+      writeCalls += 1;
+      if (!acceptWrites) return false;
+      return originalWrite(chunk);
+    };
+
+    expect(service.writeFrame(jpeg)).toBe(true);
+    expect(service.writeFrame(jpeg)).toBe(false);
+    expect(writeCalls).toBe(1);
+
+    acceptWrites = true;
+    stdin.emit("drain");
+    expect(service.writeFrame(jpeg)).toBe(true);
+    expect(writeCalls).toBe(2);
+
+    stdin.write = originalWrite;
+    const final = await service.stopRecording();
+    expect(final.active).toBe(false);
+  });
+
+  test("serializes concurrent startRecording calls without leaking ffmpeg", async () => {
+    const service = new MediaRecorderService({ recordingsDir, snapshotsDir });
+    const results = await Promise.allSettled([
+      service.startRecording({ format: "mp4", fps: 30 }),
+      service.startRecording({ format: "mp4", fps: 30 }),
+    ]);
+
+    const fulfilled = results.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof service.startRecording>>> =>
+        result.status === "fulfilled",
+    );
+    const rejected = results.filter(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toBeInstanceOf(Error);
+
+    const started = fulfilled[0]!.value;
+    expect(service.getRecordingStatus().active).toBe(true);
+    expect(service.getRecordingStatus().filePath).toBe(started.filePath);
+
+    const jpeg = sampleJpeg();
+    for (let i = 0; i < 4; i++) {
+      expect(service.writeFrame(jpeg)).toBe(true);
+    }
+    const final = await service.stopRecording();
+    expect(final.active).toBe(false);
+    expect(readdirSync(recordingsDir)).toHaveLength(1);
+    expect(final.filePath).toBe(started.filePath);
   });
 
   test("records a WebM with libvpx", async () => {

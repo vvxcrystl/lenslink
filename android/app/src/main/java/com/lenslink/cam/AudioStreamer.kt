@@ -10,16 +10,15 @@ import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
  * Captures 48 kHz mono PCM16LE from the microphone and emits LensLink binary
  * audio frames (type 0x02, metaA = sampleRate / 100 = 480, metaB = channels = 1).
  *
- * Audio is read in 20 ms chunks (960 samples / 1920 bytes). [gain] and [muted]
- * are applied in place to the little-endian samples before framing, and the
- * per-chunk RMS level (0..1) is reported through [onLevel].
+ * Audio is read in 20 ms chunks (960 samples / 1920 bytes) and sent untouched;
+ * desktop-side gain/mute are applied once on the hub. The per-chunk RMS level
+ * (0..1) is reported through [onLevel].
  *
  * All AudioRecord ownership stays on the worker thread; callers only flip the
  * volatile properties from any thread.
@@ -36,15 +35,6 @@ class AudioStreamer(
             field = value
             wake()
         }
-
-    @Volatile
-    var gain: Double = 1.0
-        set(value) {
-            field = value.coerceIn(0.0, 2.0)
-        }
-
-    @Volatile
-    var muted: Boolean = false
 
     @Volatile
     var noiseSuppression: Boolean = true
@@ -159,15 +149,11 @@ class AudioStreamer(
                 if (bytesRead < 2) continue
 
                 val usable = bytesRead and 1.inv() // whole 16-bit samples only
-                val gainNow = if (muted) 0.0 else gain
                 var sumSquares = 0.0
                 var i = 0
                 while (i < usable) {
                     val raw = ((chunk[i + 1].toInt() shl 8) or (chunk[i].toInt() and 0xFF)).toShort().toInt()
-                    val scaled = (raw * gainNow).roundToInt().coerceIn(-32768, 32767)
-                    chunk[i] = (scaled and 0xFF).toByte()
-                    chunk[i + 1] = ((scaled shr 8) and 0xFF).toByte()
-                    sumSquares += scaled.toDouble() * scaled.toDouble()
+                    sumSquares += raw.toDouble() * raw.toDouble()
                     i += 2
                 }
 

@@ -56,6 +56,35 @@ class ProtocolTest {
         assertNull(Protocol.decodeHeader(ByteArray(12)))
         val bogus = ByteArray(13).also { it[0] = 0x09 }
         assertNull(Protocol.decodeHeader(bogus))
+        assertNull(Protocol.decodeHeader(ByteArray(13), -1))
+        assertNull(Protocol.decodeHeader(ByteArray(13), 1))
+    }
+
+    @Test
+    fun decodeHeaderReadsCorrectlyAtNonZeroOffset() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xAA.toByte())
+        val frame = Protocol.encodeVideoJpegFrame(1700000000789.0, 1280, 720, jpeg)
+        val prefix = byteArrayOf(0x7F, 0x00, 0x55, 0x01)
+        val padded = prefix + frame
+
+        val header = Protocol.decodeHeader(padded, prefix.size)
+        assertNotNull(header)
+        assertEquals(Protocol.FRAME_TYPE_VIDEO_JPEG, header!!.type)
+        assertEquals(1700000000789.0, header.timestampMs, 0.0)
+        assertEquals(1280, header.metaA)
+        assertEquals(720, header.metaB)
+
+        // A trailing audio frame at a larger offset decodes independently.
+        val pcm = byteArrayOf(0x34, 0x12, 0xFE.toByte(), 0xFF.toByte())
+        val audio = Protocol.encodeAudioPcm16Frame(1700000000999.0, 48_000, 1, pcm)
+        val combined = padded + audio
+        val audioHeader = Protocol.decodeHeader(combined, padded.size)
+        assertNotNull(audioHeader)
+        assertEquals(Protocol.FRAME_TYPE_AUDIO_PCM16, audioHeader!!.type)
+        assertEquals(1700000000999.0, audioHeader.timestampMs, 0.0)
+        assertEquals(480, audioHeader.metaA)
+        assertEquals(1, audioHeader.metaB)
+        assertNull(Protocol.decodeHeader(combined, combined.size - 12))
     }
 
     @Test

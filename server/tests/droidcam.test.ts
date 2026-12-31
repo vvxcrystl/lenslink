@@ -372,6 +372,122 @@ describe("DroidCamBridge", () => {
     }
   });
 
+  test("rejects duplicate concurrent connects for the same source", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/mjpegfeed") {
+          await gate;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode("--frame\r\n"));
+            },
+          });
+          return new Response(stream, {
+            headers: { "Content-Type": "multipart/x-mixed-replace; boundary=frame" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const bridge = new DroidCamBridge({
+      onFrame: () => {},
+      onDisconnect: () => {},
+    });
+
+    try {
+      const first = bridge.connect({ host: "127.0.0.1", port: server.port! });
+      await expect(
+        bridge.connect({ host: "127.0.0.1", port: server.port! }),
+      ).rejects.toThrow(/already connected/);
+      release();
+      const info = await withTimeout(first, "first connect");
+      expect(bridge.listActive()).toEqual([info.sourceId]);
+      bridge.disconnect(info.sourceId);
+      expect(bridge.listActive()).toEqual([]);
+    } finally {
+      release();
+      bridge.disconnectAll();
+      server.stop(true);
+    }
+  });
+
+  test("disconnectAll cancels in-flight connects and clears the source reservation", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/mjpegfeed") {
+          await gate;
+        }
+        return new Response("unavailable", { status: 503 });
+      },
+    });
+
+    const bridge = new DroidCamBridge({
+      onFrame: () => {},
+      onDisconnect: () => {},
+    });
+
+    try {
+      const pending = bridge.connect({ host: "127.0.0.1", port: server.port! });
+      await Bun.sleep(10);
+      bridge.disconnectAll();
+      await expect(withTimeout(pending, "cancelled connect")).rejects.toThrow();
+      expect(bridge.listActive()).toEqual([]);
+
+      // The cancelled sourceId must be free for a later connection attempt.
+      release();
+      await expect(
+        bridge.connect({ host: "127.0.0.1", port: server.port! }),
+      ).rejects.toThrow(/HTTP 503/);
+    } finally {
+      release();
+      bridge.disconnectAll();
+      server.stop(true);
+    }
+  });
+
+  test("rejects redirects during connect", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "http://example.com/" },
+        });
+      },
+    });
+
+    const bridge = new DroidCamBridge({
+      onFrame: () => {},
+      onDisconnect: () => {},
+    });
+
+    try {
+      await expect(
+        bridge.connect({ host: "127.0.0.1", port: server.port! }),
+      ).rejects.toThrow();
+      expect(bridge.listActive()).toEqual([]);
+    } finally {
+      bridge.disconnectAll();
+      server.stop(true);
+    }
+  });
+
   test("rejects when both stream endpoints fail", async () => {
     const requests: string[] = [];
     const server = Bun.serve({

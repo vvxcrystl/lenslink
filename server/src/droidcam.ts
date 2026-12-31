@@ -38,6 +38,7 @@ const COMMAND_PATHS: Record<DroidCamCommand, string> = {
 };
 
 const CONTROL_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 5000;
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.byteLength + b.byteLength);
@@ -182,6 +183,7 @@ interface ActiveConnection {
 export class DroidCamBridge {
   private readonly options: DroidCamBridgeOptions;
   private readonly connections = new Map<string, ActiveConnection>();
+  private readonly pendingConnects = new Map<string, AbortController>();
 
   constructor(options: DroidCamBridgeOptions) {
     this.options = options;
@@ -200,24 +202,31 @@ export class DroidCamBridge {
     const name = req?.name?.trim() || `DroidCam (${host}:${port})`;
     const sourceId = `droidcam:${host}:${port}`;
 
-    if (this.connections.has(sourceId)) {
+    if (this.connections.has(sourceId) || this.pendingConnects.has(sourceId)) {
       throw new Error(`DroidCam source already connected: ${sourceId}`);
     }
 
     const controller = new AbortController();
+    this.pendingConnects.set(sourceId, controller);
+    const connectSignal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(CONNECT_TIMEOUT_MS),
+    ]);
     const baseUrl = `http://${host}:${port}`;
     const accept = "multipart/x-mixed-replace, image/jpeg, */*";
 
     let response: Response;
     try {
       response = await fetch(`${baseUrl}/mjpegfeed?${width}x${height}`, {
-        signal: controller.signal,
+        signal: connectSignal,
+        redirect: "error",
         headers: { Accept: accept },
       });
       if (response.status !== 200) {
         await discardBody(response);
         response = await fetch(`${baseUrl}/video`, {
-          signal: controller.signal,
+          signal: connectSignal,
+          redirect: "error",
           headers: { Accept: accept },
         });
       }
@@ -229,9 +238,17 @@ export class DroidCamBridge {
       if (!response.body) {
         throw new Error(`DroidCam at ${host}:${port} returned an empty stream`);
       }
+      if (connectSignal.aborted || this.pendingConnects.get(sourceId) !== controller) {
+        await discardBody(response);
+        throw new Error(`DroidCam connect cancelled: ${sourceId}`);
+      }
     } catch (err) {
       controller.abort();
       throw err;
+    } finally {
+      if (this.pendingConnects.get(sourceId) === controller) {
+        this.pendingConnects.delete(sourceId);
+      }
     }
 
     const conn: ActiveConnection = {
@@ -267,6 +284,10 @@ export class DroidCamBridge {
   }
 
   disconnectAll(): void {
+    for (const [sourceId, controller] of Array.from(this.pendingConnects.entries())) {
+      this.pendingConnects.delete(sourceId);
+      controller.abort();
+    }
     for (const sourceId of Array.from(this.connections.keys())) {
       this.disconnect(sourceId);
     }

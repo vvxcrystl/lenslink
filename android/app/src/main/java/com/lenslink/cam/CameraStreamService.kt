@@ -75,15 +75,16 @@ object StreamState {
  * to the LensLink hub while the app is backgrounded or the screen is off.
  *
  * Pipeline: CameraX [ImageAnalysis] (YUV_420_888, KEEP_ONLY_LATEST) -> NV21 -> single-pass
- * rotation/mirror/color transform -> [YuvImage] JPEG at the requested quality -> LensLink
+ * rotation transform -> [YuvImage] JPEG at the requested quality -> LensLink
  * binary frame 0x01 -> WebSocket. Audio comes from [AudioStreamer] as 0x02 frames.
  *
  * Hardware controls applied through CameraX: lens (front/back or pinned deviceId),
  * resolution/fps (rebind), JPEG quality, zoom, torch, exposure compensation.
- * Protocol fields that only affect the NV21 pipeline (rotation, mirrorX, flipY, brightness,
- * contrast, saturation) are applied per frame. focusMode/focusDistance, whiteBalanceMode/
- * colorTemperature, sharpness, lowLightBoost and gridOverlay are accepted and stored so
- * hub state stays consistent, but are not applied on-device by this client.
+ * Desktop-side fields (mirrorX, flipY, brightness, contrast, saturation, audioGain,
+ * audioMuted) are forwarded to the hub and applied there once, not on-device.
+ * focusMode/focusDistance, whiteBalanceMode/colorTemperature, sharpness, lowLightBoost
+ * and gridOverlay are accepted and stored so hub state stays consistent, but are not
+ * applied on-device by this client.
  */
 // Camera2CameraInfo is CameraX's opt-in interop, used here only to list lenses and detect
 // autofocus support. The opt-in marker is androidx.annotation.RequiresOptIn, which lint
@@ -286,8 +287,6 @@ class CameraStreamService : LifecycleService() {
                 }
             },
         ).apply {
-            gain = controls.audioGain
-            muted = controls.audioMuted
             noiseSuppression = controls.noiseSuppression
             enabled = wantsMic
         }
@@ -413,6 +412,11 @@ class CameraStreamService : LifecycleService() {
                 statusDetail = status,
             )
         }
+        if (state == ConnectionState.CONNECTED) {
+            capabilities?.let { caps ->
+                client?.sendText(Protocol.capabilitiesMessage(caps))
+            }
+        }
         updateNotification()
     }
 
@@ -475,8 +479,6 @@ class CameraStreamService : LifecycleService() {
         }
 
         if (previous.audioEnabled != updated.audioEnabled ||
-            previous.audioGain != updated.audioGain ||
-            previous.audioMuted != updated.audioMuted ||
             previous.noiseSuppression != updated.noiseSuppression
         ) {
             applyAudio(updated)
@@ -564,6 +566,30 @@ class CameraStreamService : LifecycleService() {
         val executor = cameraExecutor ?: return
         if (!running) return
 
+        // Unbind the previous use case before rebinding so lens/resolution changes
+        // release the old CameraX stream instead of leaking it.
+        val oldCamera = camera
+        val oldAnalysis = analysis
+        camera = null
+        analysis = null
+        if (oldCamera != null) {
+            try {
+                oldCamera.cameraInfo.zoomState.removeObserver(zoomObserver)
+            } catch (_: Exception) {
+                // Old camera already released.
+            }
+        }
+        try {
+            oldAnalysis?.clearAnalyzer()
+        } catch (_: Exception) {
+            // Already cleared.
+        }
+        try {
+            provider.unbindAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera unbindAll failed", e)
+        }
+
         val target = Protocol.RESOLUTIONS[requested.resolution] ?: Protocol.RESOLUTIONS.getValue("1080p")
         val selector = resolveSelector(provider, requested)
 
@@ -635,22 +661,8 @@ class CameraStreamService : LifecycleService() {
             return
         }
 
-        val oldCamera = camera
-        val oldAnalysis = analysis
         camera = bound
         analysis = newAnalysis
-        if (oldCamera != null) {
-            try {
-                oldCamera.cameraInfo.zoomState.removeObserver(zoomObserver)
-            } catch (_: Exception) {
-                // Old camera already released.
-            }
-        }
-        try {
-            oldAnalysis?.clearAnalyzer()
-        } catch (_: Exception) {
-            // Already cleared.
-        }
         try {
             bound.cameraInfo.zoomState.observe(this, zoomObserver)
         } catch (e: Exception) {
@@ -755,8 +767,6 @@ class CameraStreamService : LifecycleService() {
                 return
             }
         }
-        streamer.gain = c.audioGain
-        streamer.muted = c.audioMuted
         streamer.noiseSuppression = c.noiseSuppression
         streamer.enabled = wantsAudio
     }
@@ -896,16 +906,15 @@ class CameraStreamService : LifecycleService() {
 }
 
 /**
- * Converts CameraX YUV_420_888 frames to NV21, applies rotation / mirror / colour
- * adjustments in a single pass, and compresses to JPEG. Buffers are reused between
- * frames on the analyzer thread so steady-state streaming does not churn the heap.
+ * Converts CameraX YUV_420_888 frames to NV21, applies sensor rotation in a single
+ * pass, and compresses to JPEG. Buffers are reused between frames on the analyzer
+ * thread so steady-state streaming does not churn the heap. Mirror/flip and colour
+ * adjustments are applied once on the desktop hub, not here.
  */
 private class Nv21FrameEncoder {
     private var bufA = ByteArray(0)
     private var bufB = ByteArray(0)
     private val jpegOut = ByteArrayOutputStream(256 * 1024)
-    private val yLut = IntArray(256)
-    private val cLut = IntArray(256)
 
     fun encode(image: ImageProxy, c: CameraControls, timestampMs: Double): ByteArray? {
         val srcW = image.width
@@ -922,12 +931,7 @@ private class Nv21FrameEncoder {
 
         val rotationDegrees = image.imageInfo.rotationDegrees + c.rotation
         val rotation = (((rotationDegrees % 360) + 360) % 360 / 90) * 90
-        val mirrorX = c.mirrorX
-        val flipY = c.flipY
-        val identityLut = c.brightness == 0.0 && c.contrast == 1.0 && c.saturation == 1.0
-        if (!identityLut) buildLuts(c.brightness, c.contrast, c.saturation)
-
-        val needsTransform = rotation != 0 || mirrorX || flipY || !identityLut
+        val needsTransform = rotation != 0
         val outW: Int
         val outH: Int
         val pixels: ByteArray
@@ -939,7 +943,7 @@ private class Nv21FrameEncoder {
             outW = if (rotation == 90 || rotation == 270) srcH else srcW
             outH = if (rotation == 90 || rotation == 270) srcW else srcH
             val dest = bufB
-            transform(src, dest, srcW, srcH, outW, outH, rotation, mirrorX, flipY, identityLut)
+            transform(src, dest, srcW, srcH, outW, outH, rotation)
             // Swap so the next frame fills the other buffer.
             bufA = dest
             bufB = src
@@ -1010,18 +1014,10 @@ private class Nv21FrameEncoder {
         }
     }
 
-    private fun buildLuts(brightness: Double, contrast: Double, saturation: Double) {
-        val offset = brightness * 128.0
-        for (i in 0 until 256) {
-            yLut[i] = ((i - 128.0) * contrast + 128.0 + offset).roundToInt().coerceIn(0, 255)
-            cLut[i] = ((i - 128.0) * saturation + 128.0).roundToInt().coerceIn(0, 255)
-        }
-    }
-
     /**
-     * Single-pass geometric + colour transform. Destination coordinates map back to source
+     * Single-pass rotation transform. Destination coordinates map back to source
      * coordinates via the affine coefficients `sx = a*dx + b*dy + c`, `sy = d*dx + e*dy + f`,
-     * where rotation is clockwise in 90-degree steps and mirror/flip are applied after rotation.
+     * where rotation is clockwise in 90-degree steps.
      */
     private fun transform(
         src: ByteArray,
@@ -1031,11 +1027,8 @@ private class Nv21FrameEncoder {
         outW: Int,
         outH: Int,
         rotation: Int,
-        mirrorX: Boolean,
-        flipY: Boolean,
-        identityLut: Boolean,
     ) {
-        val yCoef = coefficients(srcW, srcH, outW, outH, rotation, mirrorX, flipY)
+        val yCoef = coefficients(srcW, srcH, rotation)
         val yA = yCoef[0]
         val yB = yCoef[1]
         val yC = yCoef[2]
@@ -1046,18 +1039,10 @@ private class Nv21FrameEncoder {
             var sx = yB * dy + yC
             var sy = yE * dy + yF
             val rowOut = dy * outW
-            if (identityLut) {
-                for (dx in 0 until outW) {
-                    dst[rowOut + dx] = src[sy * srcW + sx]
-                    sx += yA
-                    sy += yD
-                }
-            } else {
-                for (dx in 0 until outW) {
-                    dst[rowOut + dx] = yLut[src[sy * srcW + sx].toInt() and 0xFF].toByte()
-                    sx += yA
-                    sy += yD
-                }
+            for (dx in 0 until outW) {
+                dst[rowOut + dx] = src[sy * srcW + sx]
+                sx += yA
+                sy += yD
             }
         }
 
@@ -1065,7 +1050,7 @@ private class Nv21FrameEncoder {
         val uvSrcH = srcH / 2
         val uvOutW = outW / 2
         val uvOutH = outH / 2
-        val uvCoef = coefficients(uvSrcW, uvSrcH, uvOutW, uvOutH, rotation, mirrorX, flipY)
+        val uvCoef = coefficients(uvSrcW, uvSrcH, rotation)
         val cA = uvCoef[0]
         val cB = uvCoef[1]
         val cC = uvCoef[2]
@@ -1078,24 +1063,13 @@ private class Nv21FrameEncoder {
             var sx = cB * dy + cC
             var sy = cE * dy + cF
             var outIdx = dstUvBase + dy * uvOutW * 2
-            if (identityLut) {
-                for (dx in 0 until uvOutW) {
-                    val srcIdx = srcUvBase + (sy * uvSrcW + sx) * 2
-                    dst[outIdx] = src[srcIdx]
-                    dst[outIdx + 1] = src[srcIdx + 1]
-                    outIdx += 2
-                    sx += cA
-                    sy += cD
-                }
-            } else {
-                for (dx in 0 until uvOutW) {
-                    val srcIdx = srcUvBase + (sy * uvSrcW + sx) * 2
-                    dst[outIdx] = cLut[src[srcIdx].toInt() and 0xFF].toByte()
-                    dst[outIdx + 1] = cLut[src[srcIdx + 1].toInt() and 0xFF].toByte()
-                    outIdx += 2
-                    sx += cA
-                    sy += cD
-                }
+            for (dx in 0 until uvOutW) {
+                val srcIdx = srcUvBase + (sy * uvSrcW + sx) * 2
+                dst[outIdx] = src[srcIdx]
+                dst[outIdx + 1] = src[srcIdx + 1]
+                outIdx += 2
+                sx += cA
+                sy += cD
             }
         }
     }
@@ -1104,11 +1078,7 @@ private class Nv21FrameEncoder {
     private fun coefficients(
         srcW: Int,
         srcH: Int,
-        outW: Int,
-        outH: Int,
         rotation: Int,
-        mirrorX: Boolean,
-        flipY: Boolean,
     ): IntArray {
         var a: Int
         var b: Int
@@ -1133,24 +1103,6 @@ private class Nv21FrameEncoder {
                 a = 1; b = 0; c = 0
                 d = 0; e = 1; f = 0
             }
-        }
-        if (mirrorX) {
-            // dx -> outW - 1 - dx
-            val newC = c + a * (outW - 1)
-            val newF = f + d * (outW - 1)
-            a = -a
-            d = -d
-            c = newC
-            f = newF
-        }
-        if (flipY) {
-            // dy -> outH - 1 - dy
-            val newC = c + b * (outH - 1)
-            val newF = f + e * (outH - 1)
-            b = -b
-            e = -e
-            c = newC
-            f = newF
         }
         return intArrayOf(a, b, c, d, e, f)
     }

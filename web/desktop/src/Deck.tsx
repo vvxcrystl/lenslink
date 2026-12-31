@@ -15,6 +15,9 @@ const percent = (value: number) => `${Math.round(value * 100)}%`;
 
 function CameraPanel({ controls: c, patch, active }: Studio) {
   const caps = active?.capabilities;
+  const phone = active?.kind === "mobile-web" || active?.kind === "android-native";
+  const focusDisabled = !phone || !caps?.focusSupported;
+  const whiteBalanceDisabled = !phone || !caps?.whiteBalanceSupported;
   const lenses = caps?.lenses ?? [];
   return <>
     <section className="stack">
@@ -51,16 +54,16 @@ function CameraPanel({ controls: c, patch, active }: Studio) {
         display={`${c.exposureCompensation > 0 ? "+" : ""}${c.exposureCompensation.toFixed(1)} EV`}
         change={exposureCompensation => patch({ exposureCompensation })} />
       <div className="row">Focus
-        <Segments label="Focus" options={["continuous", "manual"] as const} value={c.focusMode}
+        <Segments label="Focus" disabled={focusDisabled} options={["continuous", "manual"] as const} value={c.focusMode}
           format={mode => mode === "continuous" ? "Auto" : "Manual"} change={focusMode => patch({ focusMode })} />
       </div>
-      {c.focusMode === "manual" && <Slider label="Focus distance" min={0} max={1} step={0.01}
+      {c.focusMode === "manual" && <Slider label="Focus distance" disabled={focusDisabled} min={0} max={1} step={0.01}
         value={c.focusDistance} display={percent(c.focusDistance)} change={focusDistance => patch({ focusDistance })} />}
       <div className="row">White balance
-        <Segments label="White balance" options={["auto", "manual"] as const} value={c.whiteBalanceMode}
+        <Segments label="White balance" disabled={whiteBalanceDisabled} options={["auto", "manual"] as const} value={c.whiteBalanceMode}
           format={mode => mode === "auto" ? "Auto" : "Manual"} change={whiteBalanceMode => patch({ whiteBalanceMode })} />
       </div>
-      {c.whiteBalanceMode === "manual" && <Slider label="Temperature" min={2800} max={7500} step={50}
+      {c.whiteBalanceMode === "manual" && <Slider label="Temperature" disabled={whiteBalanceDisabled} min={2800} max={7500} step={50}
         value={c.colorTemperature} display={`${c.colorTemperature} K`} change={colorTemperature => patch({ colorTemperature })} />}
     </section>
     <section className="stack">

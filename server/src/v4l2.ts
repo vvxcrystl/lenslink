@@ -279,6 +279,7 @@ export class V4l2VirtualCam {
   private loopbackLoaded = false;
   private devices: V4l2DeviceInfo[] = [];
   private lastError: string | null = null;
+  private operationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: V4l2VirtualCamOptions | VideoProcessSpawner = {}) {
     const opts: V4l2VirtualCamOptions = typeof options === "function" ? { spawn: options } : options;
@@ -343,10 +344,23 @@ export class V4l2VirtualCam {
     };
   }
 
-  async start(opts: StartVirtualCamOptions = {}): Promise<VirtualCamStatus> {
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.operationQueue.then(operation, operation);
+    this.operationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  start(opts: StartVirtualCamOptions = {}): Promise<VirtualCamStatus> {
+    return this.enqueue(() => this.startLocked(opts));
+  }
+
+  private async startLocked(opts: StartVirtualCamOptions): Promise<VirtualCamStatus> {
     try {
       if (this.pipeline) {
-        await this.stop();
+        await this.stopLocked();
       }
 
       const controls: CameraControls = {
@@ -362,13 +376,18 @@ export class V4l2VirtualCam {
 
       if (opts.devicePath) {
         const listed = status.devices.find((device) => device.path === opts.devicePath);
-        if (listed && !listed.isLoopback) {
+        const isAllowedLoopback = status.devices.some(
+          (device) => device.isLoopback && device.path === opts.devicePath,
+        );
+        if (!isAllowedLoopback) {
+          if (listed) {
+            throw new Error(
+              `${opts.devicePath} is not a v4l2loopback device (${listed.label}). Run: ${this.setupCommand}`,
+            );
+          }
           throw new Error(
-            `${opts.devicePath} is not a v4l2loopback device (${listed.label}). Run: ${this.setupCommand}`,
+            `${opts.devicePath} is not a detected v4l2loopback device. Run: ${this.setupCommand}`,
           );
-        }
-        if (!listed && !status.loopbackLoaded && loopbackDevices.length === 0) {
-          throw new Error(this.missingLoopbackMessage());
         }
         devicePath = opts.devicePath;
       } else {
@@ -515,7 +534,11 @@ export class V4l2VirtualCam {
     }
   }
 
-  async updateControls(controls: CameraControls): Promise<void> {
+  updateControls(controls: CameraControls): Promise<void> {
+    return this.enqueue(() => this.updateControlsLocked(controls));
+  }
+
+  private async updateControlsLocked(controls: CameraControls): Promise<void> {
     const base = this.pipeline ? this.pipeline.controls : this.currentControls;
     const next: CameraControls = { ...base, ...controls };
     const previous = this.pipeline;
@@ -532,14 +555,18 @@ export class V4l2VirtualCam {
       next.fps !== previous.fps;
     if (!changed) return;
 
-    await this.start({
+    await this.startLocked({
       devicePath: previous.devicePath,
       pixelFormat: previous.pixelFormat,
       controls: next,
     });
   }
 
-  async stop(): Promise<VirtualCamStatus> {
+  stop(): Promise<VirtualCamStatus> {
+    return this.enqueue(() => this.stopLocked());
+  }
+
+  private async stopLocked(): Promise<VirtualCamStatus> {
     const handle = this.pipeline;
     if (!handle) {
       return this.getStatus();

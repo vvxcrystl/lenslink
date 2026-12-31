@@ -497,6 +497,17 @@ DroidCam Video (platform:v4l2loopback-000):
     expect(cam.getStatus().lastError).toContain("/dev/video0");
   });
 
+  test("start rejects arbitrary explicit device paths even when loopback is loaded", async () => {
+    const { cam, spawned } = createTestCam();
+    await expect(cam.start({ devicePath: "/tmp/fake-camera" })).rejects.toThrow(/v4l2loopback/);
+    await expect(cam.start({ devicePath: "/dev/video10/../video0" })).rejects.toThrow(/v4l2loopback/);
+    await expect(cam.start({ devicePath: "/etc/passwd" })).rejects.toThrow(/v4l2loopback/);
+    expect(spawned).toHaveLength(0);
+    const status = cam.getStatus();
+    expect(status.active).toBe(false);
+    expect(status.loopbackLoaded).toBe(true);
+  });
+
   test("writeFrame drops frames when inactive, empty, or stdin is unavailable", async () => {
     const { cam } = createTestCam();
     const frame = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
@@ -767,6 +778,25 @@ DroidCam Video (platform:v4l2loopback-000):
     expect(spawned[0]!.handle.killSignals.length).toBeGreaterThanOrEqual(1);
     expect(cam.getStatus().active).toBe(true);
     await cam.stop();
+  });
+
+  test("serializes concurrent start and stop operations", async () => {
+    const { cam, spawned } = createTestCam();
+    await Promise.all([
+      cam.start({ controls: controls({ resolution: "720p" }) }),
+      cam.start({ controls: controls({ resolution: "480p" }) }),
+    ]);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]!.handle.stdinState.ended).toBe(true);
+    expect(spawned[0]!.handle.killSignals.length).toBeGreaterThanOrEqual(1);
+    const status = cam.getStatus();
+    expect(status.active).toBe(true);
+    expect(status.width).toBe(854);
+    expect(status.height).toBe(480);
+
+    await Promise.all([cam.stop(), cam.stop()]);
+    expect(cam.getStatus().active).toBe(false);
+    expect(spawned[1]!.handle.stdinState.ended).toBe(true);
   });
 });
 

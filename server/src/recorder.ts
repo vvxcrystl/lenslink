@@ -43,7 +43,9 @@ export class MediaRecorderService {
   private bytesWritten = 0;
   private format: "mp4" | "webm" = "mp4";
   private closePromise: Promise<CloseResult> | null = null;
-  private stopPromise: Promise<RecordingStatus> | null = null;
+  private backpressured = false;
+  private drainListener: (() => void) | null = null;
+  private operationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: MediaRecorderServiceOptions) {
     this.recordingsDir = resolve(opts.recordingsDir);
@@ -97,7 +99,20 @@ export class MediaRecorderService {
     return fullPath;
   }
 
-  async startRecording(opts: StartRecordingOptions = {}): Promise<RecordingStatus> {
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.operationQueue.then(operation, operation);
+    this.operationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  startRecording(opts: StartRecordingOptions = {}): Promise<RecordingStatus> {
+    return this.enqueue(() => this.startRecordingLocked(opts));
+  }
+
+  private async startRecordingLocked(opts: StartRecordingOptions): Promise<RecordingStatus> {
     if (this.active || this.proc) {
       throw new Error("Recording is already in progress");
     }
@@ -188,6 +203,15 @@ export class MediaRecorderService {
     this.proc = proc;
     this.stdin = proc.stdin;
     this.stdin?.on("error", () => {});
+    this.backpressured = false;
+    const stdin = this.stdin;
+    if (stdin) {
+      const onDrain = () => {
+        if (this.stdin === stdin) this.backpressured = false;
+      };
+      stdin.on("drain", onDrain);
+      this.drainListener = onDrain;
+    }
     this.active = true;
     this.filePath = filePath;
     this.startedAt = startedAt;
@@ -195,17 +219,18 @@ export class MediaRecorderService {
     this.bytesWritten = 0;
     this.format = format;
     this.closePromise = closePromise;
-    this.stopPromise = null;
 
     return this.getRecordingStatus();
   }
 
   writeFrame(jpeg: Uint8Array): boolean {
     if (!this.active || !this.stdin) return false;
+    if (this.backpressured) return false;
     if (this.stdin.destroyed || this.stdin.writableEnded) return false;
     try {
-      this.stdin.write(jpeg);
+      const accepted = this.stdin.write(jpeg);
       this.bytesWritten += jpeg.byteLength;
+      if (!accepted) this.backpressured = true;
       return true;
     } catch {
       return false;
@@ -213,15 +238,14 @@ export class MediaRecorderService {
   }
 
   stopRecording(): Promise<RecordingStatus> {
-    if (this.stopPromise) return this.stopPromise;
-    const proc = this.proc;
-    if (!proc) return Promise.resolve(this.getRecordingStatus());
+    return this.enqueue(() => this.stopRecordingLocked());
+  }
 
-    const closePromise = this.closePromise;
-    this.stopPromise = this.finishRecording(proc, closePromise).finally(() => {
-      this.stopPromise = null;
-    });
-    return this.stopPromise;
+  private async stopRecordingLocked(): Promise<RecordingStatus> {
+    const proc = this.proc;
+    if (!proc) return this.getRecordingStatus();
+
+    return this.finishRecording(proc, this.closePromise);
   }
 
   getRecordingStatus(): RecordingStatus {
@@ -285,6 +309,11 @@ export class MediaRecorderService {
 
   private finalize(proc: ChildProcess): void {
     if (this.proc !== proc) return;
+    if (this.stdin && this.drainListener) {
+      this.stdin.off("drain", this.drainListener);
+    }
+    this.drainListener = null;
+    this.backpressured = false;
     this.active = false;
     this.endedAt = Date.now();
     this.proc = null;

@@ -52,16 +52,19 @@ export function useStudio() {
       try {
         const jpeg = new Blob([payload as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
         const bitmap = await createImageBitmap(jpeg);
-        const target = canvas.current;
-        if (current === generation && target) {
-          if (target.width !== bitmap.width) target.width = bitmap.width;
-          if (target.height !== bitmap.height) target.height = bitmap.height;
-          target.getContext("2d")?.drawImage(bitmap, 0, 0);
-          setSignal(true);
-          clearTimeout(watchdog);
-          watchdog = window.setTimeout(() => setSignal(false), 3500);
+        try {
+          const target = canvas.current;
+          if (current === generation && target) {
+            if (target.width !== bitmap.width) target.width = bitmap.width;
+            if (target.height !== bitmap.height) target.height = bitmap.height;
+            target.getContext("2d")?.drawImage(bitmap, 0, 0);
+            setSignal(true);
+            clearTimeout(watchdog);
+            watchdog = window.setTimeout(() => setSignal(false), 3500);
+          }
+        } finally {
+          bitmap.close();
         }
-        bitmap.close();
       } catch {
         // A corrupt JPEG should only cost one frame.
       } finally {

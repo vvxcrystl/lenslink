@@ -2,7 +2,7 @@ import {
   Cable, CameraOff, ChevronRight, MonitorPlay, Plus, QrCode, RefreshCw,
   Smartphone, Unplug, Usb, Video, Wifi, X,
 } from "lucide-react";
-import { type ConnectionInfo, RESOLUTION_MAP, type ResolutionPreset } from "@lenslink/shared";
+import { type CameraSourceInfo, type ConnectionInfo, RESOLUTION_MAP, type ResolutionPreset, type StreamTelemetry } from "@lenslink/shared";
 import { useState, type RefObject } from "react";
 import { CopyButton, Refresh, Select, Switch } from "./controls";
 import type { Studio } from "./studio";
@@ -28,7 +28,6 @@ function Address({ usb, value = "" }: { usb?: boolean; value?: string }) {
 }
 
 function LegacyCamera({ studio }: { studio: Studio }) {
-  const [audio, setAudio] = useState(true);
   const [connecting, setConnecting] = useState(false);
   return <details className="legacy">
     <summary><Video />Connect legacy DroidCam IP<ChevronRight className="ml-auto" /></summary>
@@ -39,7 +38,7 @@ function LegacyCamera({ studio }: { studio: Studio }) {
       setConnecting(true);
       const connected = await studio.action("droidcam/connect", {
         host: String(data.get("host")).trim(), port: Number(data.get("port")),
-        resolution: data.get("resolution") as ResolutionPreset, includeAudio: audio,
+        resolution: data.get("resolution") as ResolutionPreset,
         name: String(data.get("name")).trim() || undefined,
       }, "DroidCam connected");
       setConnecting(false);
@@ -53,10 +52,20 @@ function LegacyCamera({ studio }: { studio: Studio }) {
       <div className="row">Resolution<Select label="DroidCam resolution" name="resolution" defaultValue="720p">
         {Object.keys(RESOLUTION_MAP).map(size => <option key={size} value={size}>{size === "4k" ? "4K" : size}</option>)}
       </Select></div>
-      <Switch label="Include audio" checked={audio} change={setAudio} />
       <button className="button primary" disabled={connecting || !studio.online}>{connecting ? "Connecting…" : "Connect DroidCam"}</button>
     </form>
   </details>;
+}
+
+function sourceDetails(source: CameraSourceInfo, telemetry?: StreamTelemetry) {
+  const live = telemetry?.sourceId === source.id ? telemetry : undefined;
+  const width = live?.width || source.width;
+  const height = live?.height || source.height;
+  const fps = live?.fps ?? source.fps;
+  const details = [source.transport === "local" ? "Local" : source.transport === "usb-adb" ? "USB" : "Wi-Fi"];
+  if (width && height) details.push(`${width}×${height}`);
+  if (fps > 0) details.push(`${fps} fps`);
+  return details.join(" · ");
 }
 
 export function Sources({ studio, pairing }: { studio: Studio; pairing: RefObject<HTMLDialogElement | null> }) {
@@ -77,8 +86,7 @@ export function Sources({ studio, pairing }: { studio: Studio; pairing: RefObjec
             {source.kind === "simulator" ? <MonitorPlay /> : <Smartphone />}
             <span className="min-w-0">
               <span className="truncate block">{source.name}</span>
-              <small>{source.transport === "local" ? "Local" : source.transport === "usb-adb" ? "USB" : "Wi-Fi"}
-                {source.width > 0 && ` · ${source.width}×${source.height}`}</small>
+              <small>{sourceDetails(source, source.id === state?.activeSourceId ? state.telemetry : undefined)}</small>
             </span>
             <i className="led ml-auto" />
           </button>

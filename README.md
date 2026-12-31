@@ -40,7 +40,9 @@ bun run build:web
 ./scripts/lenslink.sh
 ```
 
-`setup-linux-virtual-cam.sh` checks for `v4l2loopback`, `ffmpeg`, `v4l2-ctl`, `pactl`, and `adb`. It loads the module with the LensLink options and verifies that `/dev/video10` appears. To load the module with the same options after reboot, pass `--persist`. That writes `/etc/modules-load.d/lenslink.conf` and `/etc/modprobe.d/lenslink.conf`:
+`setup-linux-virtual-cam.sh` requires `v4l2loopback`, `ffmpeg`, and `v4l2-ctl`. It warns and continues if either optional tool is missing. The virtual microphone needs `pactl`, and USB streaming needs `adb`.
+
+The script loads the module and checks that `/dev/video10` appears. Pass `--persist` to keep the same options after reboot. This writes `/etc/modules-load.d/lenslink.conf` and `/etc/modprobe.d/lenslink.conf`.
 
 ```fish
 ./scripts/setup-linux-virtual-cam.sh --persist
@@ -50,9 +52,11 @@ bun run build:web
 
 - `--build` rebuilds both web apps before starting.
 - `--port 4748` sets the HTTP port. The default is 4748.
-- `--https-port 8443` sets the HTTPS port used for Wi-Fi connections.
+- `--https-port` sets the HTTPS port for Wi-Fi connections. It defaults to the HTTP port plus one, so HTTP port 4748 gives HTTPS port 4749.
 
-Open http://127.0.0.1:4748 on the desktop.
+Open http://127.0.0.1:4748 on the desktop. The Studio API at `/api/*` accepts only loopback connections, except for `GET /api/health`.
+
+Phones on the LAN can load `/cam/` and connect to the camera WebSocket at `/ws`. Turn on **Require PIN** in Studio to check a pairing PIN when a camera connects.
 
 ## Connect a phone
 
