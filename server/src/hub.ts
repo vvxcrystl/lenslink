@@ -1,0 +1,723 @@
+import { randomBytes } from "node:crypto";
+import path from "node:path";
+import type { ServerWebSocket } from "bun";
+import {
+  BinaryFrameType,
+  DEFAULT_CAMERA_CONTROLS,
+  decodeBinaryFrame,
+  encodeBinaryFrame,
+  type AdbDeviceInfo,
+  type CameraCapabilities,
+  type CameraControls,
+  type CameraPreset,
+  type CameraSourceInfo,
+  type ClientRole,
+  type ConnectionInfo,
+  type DroidCamConnectRequest,
+  type RecordingStatus,
+  type SnapshotInfo,
+  type SourceKind,
+  type StreamTelemetry,
+  type StudioStateSnapshot,
+  type VirtualCamStatus,
+  type VirtualMicStatus,
+  type WsMessage,
+} from "@lenslink/shared";
+import { AdbBridge } from "./adb";
+import { VirtualMic } from "./audio";
+import { buildConnectionInfo, generatePairingPin, getLanIps } from "./discovery";
+import { DroidCamBridge } from "./droidcam";
+import { MediaRecorderService } from "./recorder";
+import { CameraSimulator } from "./simulator";
+import { PresetStore } from "./store";
+import { V4l2VirtualCam } from "./v4l2";
+
+export interface WsClientData {
+  id: string;
+  role: ClientRole | null;
+  sourceId: string | null;
+  ip: string;
+  isHttps: boolean;
+  authenticated: boolean;
+}
+
+export interface LensLinkHubOptions {
+  httpPort: number;
+  httpsPort: number | null;
+  tlsEnabled: boolean;
+  dataDir: string;
+  recordingsDir: string;
+  snapshotsDir: string;
+  enableAdbPolling?: boolean;
+}
+
+const SIMULATOR_SOURCE_ID = "simulator-testsrc";
+
+export class LensLinkHub {
+  readonly adb: AdbBridge;
+  readonly v4l2: V4l2VirtualCam;
+  readonly mic: VirtualMic;
+  readonly droidcam: DroidCamBridge;
+  readonly recorder: MediaRecorderService;
+  readonly presets: PresetStore;
+  readonly simulator: CameraSimulator;
+
+  private readonly httpPort: number;
+  private readonly httpsPort: number | null;
+  private readonly tlsEnabled: boolean;
+  private readonly enableAdbPolling: boolean;
+
+  private studioClients = new Set<ServerWebSocket<WsClientData>>();
+  private cameraSockets = new Map<string, ServerWebSocket<WsClientData>>();
+  private sources = new Map<string, CameraSourceInfo>();
+  private activeSourceId: string | null = null;
+  private controls: CameraControls = { ...DEFAULT_CAMERA_CONTROLS };
+
+  private pairingPin: string = generatePairingPin();
+  private pinRequired = false;
+  private connectionInfo: ConnectionInfo;
+
+  private lastFrameJpeg: Uint8Array | null = null;
+  private lastFrameWidth = 0;
+  private lastFrameHeight = 0;
+
+  // Telemetry accumulators (reset every 1s window)
+  private windowFrames = 0;
+  private windowBytes = 0;
+  private windowLatencySum = 0;
+  private windowLatencyCount = 0;
+  private totalFramesReceived = 0;
+  private totalFramesDropped = 0;
+  private streamStartedAt: number | null = null;
+  private telemetry: StreamTelemetry;
+  private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(opts: LensLinkHubOptions) {
+    this.httpPort = opts.httpPort;
+    this.httpsPort = opts.httpsPort;
+    this.tlsEnabled = opts.tlsEnabled;
+    this.enableAdbPolling = opts.enableAdbPolling ?? true;
+
+    this.adb = new AdbBridge({
+      port: opts.httpPort,
+      onDevicesChange: () => {
+        this.broadcastState();
+      },
+    });
+
+    this.v4l2 = new V4l2VirtualCam();
+    this.mic = new VirtualMic();
+    this.recorder = new MediaRecorderService({
+      recordingsDir: opts.recordingsDir,
+      snapshotsDir: opts.snapshotsDir,
+    });
+    this.presets = new PresetStore(path.join(opts.dataDir, "presets.json"));
+
+    this.droidcam = new DroidCamBridge({
+      onFrame: (sourceId, jpeg, width, height) => {
+        this.handleIncomingVideoFrame(sourceId, jpeg, width, height, Date.now());
+      },
+      onDisconnect: (sourceId) => {
+        this.removeSource(sourceId);
+      },
+    });
+
+    this.simulator = new CameraSimulator({
+      onFrame: (jpeg, width, height) => {
+        this.handleIncomingVideoFrame(SIMULATOR_SOURCE_ID, jpeg, width, height, Date.now());
+      },
+    });
+
+    this.telemetry = this.makeEmptyTelemetry();
+    this.connectionInfo = {
+      httpPort: opts.httpPort,
+      httpsPort: opts.httpsPort,
+      tlsEnabled: opts.tlsEnabled,
+      lanIps: getLanIps(),
+      primaryUrl: `http://127.0.0.1:${opts.httpPort}/cam/`,
+      usbUrl: `http://127.0.0.1:${opts.httpPort}/cam/`,
+      qrSvg: "",
+      pairingPin: this.pairingPin,
+      pinRequired: this.pinRequired,
+    };
+  }
+
+  async init(): Promise<void> {
+    await Promise.all([
+      this.presets.load(),
+      this.v4l2.detect(),
+      this.mic.detectBackend(),
+      this.refreshConnectionInfo(),
+    ]);
+
+    if (this.enableAdbPolling) {
+      await this.adb.refresh().catch(() => []);
+      this.adb.startPolling();
+    }
+
+    this.telemetryTimer = setInterval(() => {
+      this.flushTelemetryWindow();
+    }, 1000);
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.telemetryTimer) {
+      clearInterval(this.telemetryTimer);
+      this.telemetryTimer = null;
+    }
+    this.adb.stopPolling();
+    this.droidcam.disconnectAll();
+    await this.simulator.stop().catch(() => {});
+    if (this.recorder.getRecordingStatus().active) {
+      await this.recorder.stopRecording().catch(() => {});
+    }
+    await this.v4l2.stop().catch(() => {});
+    await this.mic.stop().catch(() => {});
+  }
+
+  private makeEmptyTelemetry(): StreamTelemetry {
+    return {
+      sourceId: this.activeSourceId,
+      fps: 0,
+      bitrateKbps: 0,
+      latencyMs: 0,
+      width: 0,
+      height: 0,
+      codec: "jpeg",
+      framesReceived: this.totalFramesReceived,
+      framesDropped: this.totalFramesDropped,
+      audioLevel: 0,
+      audioSampleRate: 48000,
+      uptimeSec: 0,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private flushTelemetryWindow(): void {
+    const now = Date.now();
+    const fps = this.windowFrames;
+    const bitrateKbps = Math.round((this.windowBytes * 8) / 1000);
+    const latencyMs =
+      this.windowLatencyCount > 0
+        ? Math.max(0, Math.round(this.windowLatencySum / this.windowLatencyCount))
+        : 0;
+    const uptimeSec =
+      this.activeSourceId && this.streamStartedAt
+        ? Math.max(0, Math.floor((now - this.streamStartedAt) / 1000))
+        : 0;
+
+    this.telemetry = {
+      ...this.telemetry,
+      sourceId: this.activeSourceId,
+      fps,
+      bitrateKbps,
+      latencyMs,
+      width: this.lastFrameWidth,
+      height: this.lastFrameHeight,
+      framesReceived: this.totalFramesReceived,
+      framesDropped: this.totalFramesDropped,
+      uptimeSec,
+      updatedAt: now,
+    };
+
+    if (this.activeSourceId) {
+      const src = this.sources.get(this.activeSourceId);
+      if (src) {
+        src.fps = fps;
+        if (this.lastFrameWidth > 0) src.width = this.lastFrameWidth;
+        if (this.lastFrameHeight > 0) src.height = this.lastFrameHeight;
+      }
+    }
+
+    this.windowFrames = 0;
+    this.windowBytes = 0;
+    this.windowLatencySum = 0;
+    this.windowLatencyCount = 0;
+
+    this.broadcastToStudios({ type: "telemetry", telemetry: this.telemetry });
+  }
+
+  async refreshConnectionInfo(): Promise<ConnectionInfo> {
+    this.connectionInfo = await buildConnectionInfo({
+      httpPort: this.httpPort,
+      httpsPort: this.httpsPort,
+      tlsEnabled: this.tlsEnabled,
+      pairingPin: this.pairingPin,
+      pinRequired: this.pinRequired,
+    });
+    return this.connectionInfo;
+  }
+
+  async updatePairingPin(opts: {
+    pinRequired?: boolean;
+    regenerate?: boolean;
+  }): Promise<ConnectionInfo> {
+    if (typeof opts.pinRequired === "boolean") {
+      this.pinRequired = opts.pinRequired;
+    }
+    if (opts.regenerate) {
+      this.pairingPin = generatePairingPin();
+    }
+    const info = await this.refreshConnectionInfo();
+    this.broadcastState();
+    return info;
+  }
+
+  getStateSnapshot(): StudioStateSnapshot {
+    const sources = Array.from(this.sources.values()).map((s) => ({
+      ...s,
+      active: s.id === this.activeSourceId,
+    }));
+    return {
+      sources,
+      activeSourceId: this.activeSourceId,
+      controls: { ...this.controls },
+      telemetry: { ...this.telemetry },
+      adbDevices: this.adb.getDevices(),
+      virtualCam: this.v4l2.getStatus(),
+      virtualMic: this.mic.getStatus(),
+      recording: this.recorder.getRecordingStatus(),
+      recentSnapshots: this.recorder.getRecentSnapshots(),
+      presets: this.presets.list(),
+      connection: { ...this.connectionInfo },
+    };
+  }
+
+  private sendJson(ws: ServerWebSocket<WsClientData>, msg: WsMessage): void {
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch {
+      // Ignore closed sockets
+    }
+  }
+
+  private broadcastToStudios(msg: WsMessage): void {
+    const payload = JSON.stringify(msg);
+    for (const ws of this.studioClients) {
+      try {
+        ws.send(payload);
+      } catch {
+        this.studioClients.delete(ws);
+      }
+    }
+  }
+
+  broadcastState(): void {
+    this.broadcastToStudios({ type: "state", state: this.getStateSnapshot() });
+  }
+
+  async updateControls(patch: Partial<CameraControls>): Promise<StudioStateSnapshot> {
+    this.controls = { ...this.controls, ...patch };
+    this.mic.updateSettings({
+      muted: this.controls.audioMuted || !this.controls.audioEnabled,
+      gain: this.controls.audioGain,
+      noiseSuppression: this.controls.noiseSuppression,
+    });
+    await this.v4l2.updateControls(this.controls).catch(() => {});
+
+    // Forward controls to active camera socket (or all connected camera sockets)
+    const updateMsg = JSON.stringify({ type: "controls:update", patch } satisfies WsMessage);
+    for (const ws of this.cameraSockets.values()) {
+      try {
+        ws.send(updateMsg);
+      } catch {
+        // Ignore closed socket
+      }
+    }
+
+    this.broadcastState();
+    return this.getStateSnapshot();
+  }
+
+  selectSource(sourceId: string | null): StudioStateSnapshot {
+    if (sourceId === null) {
+      this.activeSourceId = null;
+      this.streamStartedAt = null;
+    } else if (this.sources.has(sourceId)) {
+      this.activeSourceId = sourceId;
+      this.streamStartedAt = Date.now();
+    }
+    this.broadcastState();
+    return this.getStateSnapshot();
+  }
+
+  private addSource(info: CameraSourceInfo): void {
+    this.sources.set(info.id, info);
+    if (!this.activeSourceId) {
+      this.activeSourceId = info.id;
+      this.streamStartedAt = Date.now();
+    }
+    this.broadcastState();
+  }
+
+  private removeSource(sourceId: string): void {
+    if (!this.sources.has(sourceId)) return;
+    this.sources.delete(sourceId);
+    this.cameraSockets.delete(sourceId);
+    if (this.activeSourceId === sourceId) {
+      const next = this.sources.keys().next().value ?? null;
+      this.activeSourceId = next;
+      this.streamStartedAt = next ? Date.now() : null;
+    }
+    this.broadcastState();
+  }
+
+  private handleIncomingVideoFrame(
+    sourceId: string,
+    jpeg: Uint8Array,
+    width: number,
+    height: number,
+    timestampMs: number,
+  ): void {
+    if (sourceId !== this.activeSourceId) return;
+
+    this.lastFrameJpeg = jpeg;
+    if (width > 0) this.lastFrameWidth = width;
+    if (height > 0) this.lastFrameHeight = height;
+
+    this.totalFramesReceived++;
+    this.windowFrames++;
+    this.windowBytes += jpeg.byteLength;
+
+    const now = Date.now();
+    const delta = now - timestampMs;
+    if (Number.isFinite(delta) && delta >= 0 && delta < 10_000) {
+      this.windowLatencySum += delta;
+      this.windowLatencyCount++;
+    }
+
+    // Feed Linux V4L2 virtual camera if active
+    if (this.v4l2.getStatus().active) {
+      const ok = this.v4l2.writeFrame(jpeg);
+      if (!ok) this.totalFramesDropped++;
+    }
+
+    // Feed local recorder if active
+    if (this.recorder.getRecordingStatus().active) {
+      this.recorder.writeFrame(jpeg);
+    }
+
+    // Relay binary frame to connected desktop studio clients
+    if (this.studioClients.size > 0) {
+      const packet = encodeBinaryFrame(
+        BinaryFrameType.VideoJpeg,
+        timestampMs,
+        this.lastFrameWidth,
+        this.lastFrameHeight,
+        jpeg,
+      );
+      for (const ws of this.studioClients) {
+        try {
+          ws.send(packet);
+        } catch {
+          this.studioClients.delete(ws);
+        }
+      }
+    }
+  }
+
+  private handleIncomingAudioFrame(
+    sourceId: string,
+    pcm: Uint8Array,
+    sampleRate: number,
+    channels: number,
+  ): void {
+    if (sourceId !== this.activeSourceId) return;
+    const rms = this.mic.writeAudio(pcm, sampleRate, channels);
+    this.telemetry.audioLevel = rms;
+    this.telemetry.audioSampleRate = sampleRate;
+  }
+
+  // Simulator controls
+  async startSimulator(opts?: {
+    width?: number;
+    height?: number;
+    fps?: number;
+  }): Promise<StudioStateSnapshot> {
+    if (this.simulator.isRunning()) {
+      await this.simulator.stop();
+    }
+    await this.simulator.start(opts);
+    const dims = this.simulator.getDimensions();
+    this.addSource({
+      id: SIMULATOR_SOURCE_ID,
+      name: "Test Pattern Simulator",
+      kind: "simulator",
+      connected: true,
+      active: true,
+      transport: "local",
+      width: dims.width,
+      height: dims.height,
+      fps: dims.fps,
+      connectedAt: Date.now(),
+    });
+    this.selectSource(SIMULATOR_SOURCE_ID);
+    return this.getStateSnapshot();
+  }
+
+  async stopSimulator(): Promise<StudioStateSnapshot> {
+    await this.simulator.stop();
+    this.removeSource(SIMULATOR_SOURCE_ID);
+    return this.getStateSnapshot();
+  }
+
+  // Legacy DroidCam controls
+  async connectDroidCam(req: DroidCamConnectRequest): Promise<StudioStateSnapshot> {
+    const info = await this.droidcam.connect(req);
+    this.addSource({
+      id: info.sourceId,
+      name: info.name,
+      kind: "droidcam-legacy",
+      connected: true,
+      active: true,
+      ip: info.host,
+      transport: "wifi-http",
+      width: info.width,
+      height: info.height,
+      fps: 30,
+      connectedAt: Date.now(),
+    });
+    this.selectSource(info.sourceId);
+    return this.getStateSnapshot();
+  }
+
+  disconnectDroidCam(sourceId: string): StudioStateSnapshot {
+    this.droidcam.disconnect(sourceId);
+    this.removeSource(sourceId);
+    return this.getStateSnapshot();
+  }
+
+  // Virtual Cam / Mic / Recording / Snapshots / Presets / ADB
+  async startVirtualCam(opts?: {
+    devicePath?: string;
+    pixelFormat?: "yuyv422" | "yuv420p";
+  }): Promise<VirtualCamStatus> {
+    const status = await this.v4l2.start({
+      devicePath: opts?.devicePath,
+      pixelFormat: opts?.pixelFormat,
+      controls: this.controls,
+    });
+    this.broadcastState();
+    return status;
+  }
+
+  async stopVirtualCam(): Promise<VirtualCamStatus> {
+    const status = await this.v4l2.stop();
+    this.broadcastState();
+    return status;
+  }
+
+  async refreshVirtualCam(): Promise<VirtualCamStatus> {
+    const status = await this.v4l2.detect();
+    this.broadcastState();
+    return status;
+  }
+
+  async startVirtualMic(): Promise<VirtualMicStatus> {
+    const status = await this.mic.start({ sampleRate: 48000, channels: 1 });
+    this.broadcastState();
+    return status;
+  }
+
+  async stopVirtualMic(): Promise<VirtualMicStatus> {
+    const status = await this.mic.stop();
+    this.broadcastState();
+    return status;
+  }
+
+  async startRecording(opts?: { format?: "mp4" | "webm" }): Promise<RecordingStatus> {
+    const status = await this.recorder.startRecording({
+      format: opts?.format ?? "mp4",
+      fps: this.controls.fps,
+    });
+    this.broadcastState();
+    return status;
+  }
+
+  async stopRecording(): Promise<RecordingStatus> {
+    const status = await this.recorder.stopRecording();
+    this.broadcastState();
+    return status;
+  }
+
+  async takeSnapshot(): Promise<SnapshotInfo> {
+    if (!this.lastFrameJpeg || this.lastFrameJpeg.byteLength === 0) {
+      throw new Error("No video frame available yet to capture a snapshot");
+    }
+    const info = await this.recorder.saveSnapshot(
+      this.lastFrameJpeg,
+      this.lastFrameWidth || 1280,
+      this.lastFrameHeight || 720,
+    );
+    this.broadcastState();
+    return info;
+  }
+
+  async savePreset(input: {
+    name: string;
+    description?: string;
+    controls: CameraControls;
+  }): Promise<CameraPreset> {
+    const preset = await this.presets.save(input);
+    this.broadcastState();
+    return preset;
+  }
+
+  async deletePreset(id: string): Promise<boolean> {
+    const ok = await this.presets.remove(id);
+    this.broadcastState();
+    return ok;
+  }
+
+  async refreshAdb(): Promise<AdbDeviceInfo[]> {
+    const devices = await this.adb.refresh();
+    this.broadcastState();
+    return devices;
+  }
+
+  // WebSocket lifecycle handlers
+  onWsOpen(_ws: ServerWebSocket<WsClientData>): void {
+    // Wait for hello handshake
+  }
+
+  onWsMessage(ws: ServerWebSocket<WsClientData>, message: string | Buffer | Uint8Array): void {
+    if (typeof message === "string") {
+      let parsed: WsMessage;
+      try {
+        parsed = JSON.parse(message) as WsMessage;
+      } catch {
+        this.sendJson(ws, { type: "error", message: "Invalid JSON message" });
+        return;
+      }
+      this.handleWsJson(ws, parsed);
+      return;
+    }
+
+    // Binary video/audio frame from camera client
+    if (ws.data.role !== "camera" || !ws.data.sourceId) return;
+    const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
+    const decoded = decodeBinaryFrame(bytes);
+    if (!decoded) return;
+
+    if (decoded.type === BinaryFrameType.VideoJpeg) {
+      this.handleIncomingVideoFrame(
+        ws.data.sourceId,
+        decoded.payload,
+        decoded.metaA,
+        decoded.metaB,
+        decoded.timestampMs,
+      );
+    } else if (decoded.type === BinaryFrameType.AudioPcm16) {
+      const sampleRate = decoded.metaA > 0 ? decoded.metaA * 100 : 48000;
+      const channels = decoded.metaB > 0 ? decoded.metaB : 1;
+      this.handleIncomingAudioFrame(ws.data.sourceId, decoded.payload, sampleRate, channels);
+    }
+  }
+
+  private handleWsJson(ws: ServerWebSocket<WsClientData>, msg: WsMessage): void {
+    switch (msg.type) {
+      case "hello": {
+        if (msg.role === "studio") {
+          ws.data.role = "studio";
+          ws.data.authenticated = true;
+          this.studioClients.add(ws);
+          this.sendJson(ws, {
+            type: "welcome",
+            clientId: ws.data.id,
+            state: this.getStateSnapshot(),
+          });
+          return;
+        }
+
+        if (msg.role === "camera") {
+          if (this.pinRequired && msg.pin !== this.pairingPin) {
+            this.sendJson(ws, {
+              type: "error",
+              message: "Invalid or missing pairing PIN",
+            });
+            return;
+          }
+          const sourceId = `cam-${randomBytes(4).toString("hex")}`;
+          ws.data.role = "camera";
+          ws.data.sourceId = sourceId;
+          ws.data.authenticated = true;
+          this.cameraSockets.set(sourceId, ws);
+
+          const isLocalhost =
+            ws.data.ip === "127.0.0.1" ||
+            ws.data.ip === "::1" ||
+            ws.data.ip === "::ffff:127.0.0.1";
+          const transport: CameraSourceInfo["transport"] = isLocalhost
+            ? "usb-adb"
+            : ws.data.isHttps
+              ? "wifi-https"
+              : "wifi-http";
+          const kind: SourceKind = msg.kind ?? "mobile-web";
+
+          this.addSource({
+            id: sourceId,
+            name: msg.name?.trim() || (isLocalhost ? "USB Phone Camera" : "Phone Camera"),
+            kind,
+            connected: true,
+            active: this.activeSourceId === null,
+            ip: ws.data.ip,
+            transport,
+            width: 0,
+            height: 0,
+            fps: 0,
+            capabilities: msg.capabilities,
+            connectedAt: Date.now(),
+          });
+
+          this.sendJson(ws, {
+            type: "welcome",
+            clientId: sourceId,
+            state: this.getStateSnapshot(),
+          });
+          this.sendJson(ws, {
+            type: "controls:update",
+            patch: this.controls,
+          });
+        }
+        return;
+      }
+
+      case "controls:update": {
+        void this.updateControls(msg.patch);
+        return;
+      }
+
+      case "source:select": {
+        this.selectSource(msg.sourceId);
+        return;
+      }
+
+      case "capabilities": {
+        if (ws.data.role === "camera" && ws.data.sourceId) {
+          const src = this.sources.get(ws.data.sourceId);
+          if (src) {
+            src.capabilities = msg.capabilities;
+            this.broadcastState();
+          }
+        }
+        return;
+      }
+
+      case "ping": {
+        this.sendJson(ws, { type: "pong", ts: msg.ts });
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  onWsClose(ws: ServerWebSocket<WsClientData>): void {
+    if (ws.data.role === "studio") {
+      this.studioClients.delete(ws);
+    } else if (ws.data.role === "camera" && ws.data.sourceId) {
+      this.removeSource(ws.data.sourceId);
+    }
+  }
+}

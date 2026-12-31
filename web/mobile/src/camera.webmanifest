@@ -1,0 +1,16 @@
+{
+  "name": "LensLink Camera",
+  "short_name": "LensLink",
+  "start_url": "/cam/",
+  "scope": "/cam/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj4KICA8cmVjdCB3aWR0aD0iMTAwIiBoZWlnaHQ9IjEwMCIgcng9IjIzIiBmaWxsPSIjMDgwZDEwIi8+CiAgPGcgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjODNlYWQ2IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCI+CiAgICA8Y2lyY2xlIGN4PSI1MCIgY3k9IjUwIiByPSIzNCIvPgogICAgPHBhdGggaWQ9ImJsYWRlIiBkPSJNMTkgMzZINTgiLz4KICAgIDx1c2UgaHJlZj0iI2JsYWRlIiB0cmFuc2Zvcm09InJvdGF0ZSg2MCA1MCA1MCkiLz4KICAgIDx1c2UgaHJlZj0iI2JsYWRlIiB0cmFuc2Zvcm09InJvdGF0ZSgxMjAgNTAgNTApIi8+CiAgICA8dXNlIGhyZWY9IiNibGFkZSIgdHJhbnNmb3JtPSJyb3RhdGUoMTgwIDUwIDUwKSIvPgogICAgPHVzZSBocmVmPSIjYmxhZGUiIHRyYW5zZm9ybT0icm90YXRlKDI0MCA1MCA1MCkiLz4KICAgIDx1c2UgaHJlZj0iI2JsYWRlIiB0cmFuc2Zvcm09InJvdGF0ZSgzMDAgNTAgNTApIi8+CiAgPC9nPgo8L3N2Zz4K",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

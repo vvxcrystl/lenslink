@@ -1,0 +1,172 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  BinaryFrameType, decodeBinaryFrame, DEFAULT_CAMERA_CONTROLS,
+  type CameraControls, type StudioStateSnapshot, type WsMessage,
+} from "@lenslink/shared";
+
+export type Patch = (patch: Partial<CameraControls>) => void;
+export type Action = (path: string, body?: object, success?: string) => Promise<boolean>;
+
+export function useStudio() {
+  const [state, setState] = useState<StudioStateSnapshot>();
+  const [online, setOnline] = useState(false);
+  const [signal, setSignal] = useState(false);
+  const [notice, setNotice] = useState<{ message: string; error: boolean }>();
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const socket = useRef<WebSocket | null>(null);
+  const pending = useRef(new Set<string>());
+
+  const notify = useCallback((message: string, error = false) => {
+    setNotice({ message, error });
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(undefined), notice.error ? 7000 : 3200);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
+  useEffect(() => {
+    let closed = false;
+    let reconnect: number;
+    let watchdog: number;
+    let activeId: string | null = null;
+    let generation = 0;
+    let decoding = false;
+    let queued: Uint8Array | undefined;
+    const reset = () => {
+      generation++;
+      queued = undefined;
+      clearTimeout(watchdog);
+      setSignal(false);
+    };
+
+    // Keep only the newest waiting frame when the decoder falls behind.
+    async function render(payload: Uint8Array) {
+      if (decoding) {
+        queued = payload;
+        return;
+      }
+      decoding = true;
+      const current = generation;
+      try {
+        const jpeg = new Blob([payload as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
+        const bitmap = await createImageBitmap(jpeg);
+        const target = canvas.current;
+        if (current === generation && target) {
+          if (target.width !== bitmap.width) target.width = bitmap.width;
+          if (target.height !== bitmap.height) target.height = bitmap.height;
+          target.getContext("2d")?.drawImage(bitmap, 0, 0);
+          setSignal(true);
+          clearTimeout(watchdog);
+          watchdog = window.setTimeout(() => setSignal(false), 3500);
+        }
+        bitmap.close();
+      } catch {
+        // A corrupt JPEG should only cost one frame.
+      } finally {
+        decoding = false;
+        if (queued) {
+          const next = queued;
+          queued = undefined;
+          void render(next);
+        }
+      }
+    }
+
+    function connect() {
+      const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+      socket.current = ws;
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => ws.send(JSON.stringify({ type: "hello", role: "studio" }));
+      ws.onmessage = ({ data }) => {
+        if (closed) return;
+        if (data instanceof ArrayBuffer) {
+          const frame = decodeBinaryFrame(new Uint8Array(data));
+          if (activeId && frame?.type === BinaryFrameType.VideoJpeg) void render(frame.payload);
+          return;
+        }
+        const message: WsMessage = JSON.parse(data);
+        switch (message.type) {
+          case "welcome":
+          case "state":
+            if (activeId !== message.state.activeSourceId) reset();
+            activeId = message.state.activeSourceId;
+            setState(message.state);
+            setOnline(true);
+            break;
+          case "telemetry":
+            setState(prev => prev && { ...prev, telemetry: message.telemetry });
+            break;
+          case "ping":
+            ws.send(JSON.stringify({ type: "pong", ts: message.ts }));
+            break;
+          case "error":
+            notify(message.message, true);
+        }
+      };
+      ws.onclose = () => {
+        if (closed) return;
+        setOnline(false);
+        reset();
+        reconnect = window.setTimeout(connect, 1800);
+      };
+    }
+    connect();
+    return () => {
+      closed = true;
+      generation++;
+      queued = undefined;
+      clearTimeout(watchdog);
+      clearTimeout(reconnect);
+      socket.current?.close();
+    };
+  }, [notify]);
+
+  const action: Action = async (path, body = {}, success) => {
+    if (pending.current.has(path)) return false;
+    pending.current.add(path);
+    try {
+      const deleting = path.startsWith("presets/");
+      const response = await fetch(`/api/${path}`, {
+        method: deleting ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: deleting ? undefined : JSON.stringify(body),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.error || data?.ok === false) {
+        throw new Error(data?.error || data?.message || `Request failed (${response.status})`);
+      }
+      if (success) notify(success);
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "The studio could not reach the hub.", true);
+      return false;
+    } finally {
+      pending.current.delete(path);
+    }
+  };
+
+  function send(message: WsMessage) {
+    if (socket.current?.readyState !== WebSocket.OPEN || !online) {
+      notify("Waiting for the studio to reconnect.", true);
+      return false;
+    }
+    socket.current.send(JSON.stringify(message));
+    return true;
+  }
+
+  const patch: Patch = patch => {
+    if (send({ type: "controls:update", patch })) {
+      setState(prev => prev && { ...prev, controls: { ...prev.controls, ...patch } });
+    }
+  };
+  return {
+    state, online, signal, canvas, action, patch, notify, notice,
+    dismiss: () => setNotice(undefined),
+    controls: state?.controls ?? DEFAULT_CAMERA_CONTROLS,
+    active: state?.sources.find(source => source.id === state.activeSourceId),
+    selectSource: (sourceId: string) => send({ type: "source:select", sourceId }),
+  };
+}
+export type Studio = ReturnType<typeof useStudio>;
