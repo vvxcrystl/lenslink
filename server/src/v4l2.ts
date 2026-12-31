@@ -251,12 +251,8 @@ function buildFfmpegArgs(
 ): string[] {
   const inputArgs =
     inputCodec === "h264"
-      ? ["-fflags", "nobuffer", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0"]
+      ? ["-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough"]
       : [
-          "-fflags",
-          "nobuffer",
-          "-flags",
-          "low_delay",
           "-f",
           "image2pipe",
           "-vcodec",
